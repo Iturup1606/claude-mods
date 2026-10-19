@@ -1,6 +1,6 @@
 {
   "name": "merged-cleanup",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "/merged <PR number>: checks the PR is MERGED and its branch is merged into main, shows what goes (worktree, local branch, optionally the remote one) with file count and size, deletes after a yes. For agent-rules only, appends a line to D:\\MyProject\\skill-audit\\changes.md; other repos get no journal. Never deletes the current branch, main, or branches with uncommitted or unmerged changes.",
   "author": { "name": "Igor (AuroKai)" },
   "license": "MIT",

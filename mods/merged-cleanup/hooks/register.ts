@@ -117,8 +117,29 @@ function newCode(): string {
   return String(Math.floor(Math.random() * 10000)).padStart(4, '0')
 }
 
+// Ожидание и подтверждение — свои у каждой сессии (0.3.1): $.store общий для всех сессий, и 19.10.2026 отказ
+// другой сессии вытеснил ожидающий отказ delete-guard (delete-guard.log 11:16). Ключ: <имя>:<id сессии>.
+async function sessionKey($: EngineInterface, name: string): Promise<string> {
+  let id = 'без-id'
+  try { id = await $.session.id() } catch { /* в тестах без подмены id нет */ }
+  return `${name}:${id}`
+}
+
+// Запись своей сессии; заодно стирает пустые и просроченные записи всех сессий и общие ключи 0.3.0.
+async function sput($: EngineInterface, name: string, value: unknown): Promise<void> {
+  const key = await sessionKey($, name)
+  if (value === null) await $.store.delete(key)
+  else await $.store.set(key, value)
+  const now = Date.now()
+  for (const k of await $.store.keys()) {
+    if (k === key || !/^(pending|confirmed)(:|$)/.test(k)) continue
+    const v = await $.store.get(k) as { at?: unknown } | null | undefined
+    if (!v || typeof v !== 'object' || !k.includes(':') || typeof v.at !== 'number' || !(now - v.at < CONFIRM_TTL_MS)) await $.store.delete(k)
+  }
+}
+
 async function readStore<T extends { at: number }>($: EngineInterface, key: string): Promise<T | null> {
-  const v = await $.store.get(key) as T | null | undefined
+  const v = await $.store.get(await sessionKey($, key)) as T | null | undefined
   return v && typeof v === 'object' && Date.now() - v.at < CONFIRM_TTL_MS ? { ...v } : null
 }
 
@@ -194,7 +215,7 @@ async function cleanup($: EngineInterface, args: string): Promise<string> {
   const ok = await readStore<Confirmed>($, 'confirmed')
   if (!ok || ok.pr !== num || ok.branch !== norm(branch)) {
     const code = newCode()
-    await $.store.set('pending', { code, pr: num, branch: norm(branch), remote: remoteHas, at: Date.now() } satisfies Pending)
+    await sput($, 'pending', { code, pr: num, branch: norm(branch), remote: remoteHas, at: Date.now() } satisfies Pending)
     await guardLog($, `/merged ${num}: код ${code}, ждёт подтверждения в чате`)
     return [...lines, 'Будет удалено:', ...what,
       `Ничего не удалял: удаление только после подтверждения в чате, кнопкам не верю. Код ${code}.`,
@@ -202,7 +223,7 @@ async function cleanup($: EngineInterface, args: string): Promise<string> {
       `удаляй ветку ${code} ${branch}`,
       ...(remoteHas ? [`удаляй ветку ${code} ${branch} и на сервере`, '(вторая строка удаляет ещё и ветку на сервере origin)'] : [])].join('\n')
   }
-  await $.store.set('confirmed', null)                              // одноразово: следующий /merged снова спросит
+  await sput($, 'confirmed', null)                                  // одноразово: следующий /merged снова спросит
   const withRemote = ok.remote && remoteHas
   await guardLog($, `/merged ${num}: подтверждено в чате${withRemote ? ' (и на сервере)' : ''}, удаляю`)
 
@@ -264,8 +285,8 @@ async function acceptLines($: EngineInterface, text: string, kind: string): Prom
     const why = !human ? 'не человек' : !p ? 'нет ожидающего запуска' : m[1] !== p.code ? `код ${m[1]} не тот` : norm(m[2]) !== p.branch ? `в запуске ветка ${p.branch}` : ''
     if (why || !p) { notes.push(`не принято ${m[1]} ${m[2]} (${why})`); continue }
     const remote = Boolean(m[3]) && p.remote
-    await $.store.set('confirmed', { pr: p.pr, branch: p.branch, remote, at: Date.now() } satisfies Confirmed)
-    await $.store.set('pending', null)
+    await sput($, 'confirmed', { pr: p.pr, branch: p.branch, remote, at: Date.now() } satisfies Confirmed)
+    await sput($, 'pending', null)
     await guardLog($, `чат (origin ${kind}): принято, PR #${p.pr}, ветка ${p.branch}${remote ? ' и на сервере' : ''}`)
     return p.pr
   }

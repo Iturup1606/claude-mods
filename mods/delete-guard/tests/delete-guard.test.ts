@@ -163,6 +163,28 @@ describe('подтверждение в чате', () => {
     await $.tool.call({ tool: 'PowerShell', command: 'git branch -D feature-x' })
     expect(ran.n).toBe(1)
   })
+  test('две сессии: отказ другой сессии не вытесняет свой, чужой код в своей сессии не работает', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    let sid = 'A'
+    on('session.id', () => ({ value: sid }))
+    const codeA = codeOf(await $.tool.call({ tool: 'PowerShell', command: DEL }))
+    sid = 'B'
+    const codeB = codeOf(await $.tool.call({ tool: 'PowerShell', command: DEL }))
+    sid = 'A'
+    if (codeB !== codeA) {
+      await say($, `удаляй ${codeB} D:\\t\\a.txt`)
+      await $.tool.call({ tool: 'PowerShell', command: DEL })
+      expect(ran.n).toBe(0)
+    }
+    const codeA2 = codeOf(await $.tool.call({ tool: 'PowerShell', command: DEL }))
+    sid = 'B'
+    await $.tool.call({ tool: 'PowerShell', command: DEL })        // ещё один отказ в B между отказом A и строкой
+    sid = 'A'
+    await say($, `удаляй ${codeA2} D:\\t\\a.txt`)
+    await $.tool.call({ tool: 'PowerShell', command: DEL })
+    expect(ran.n).toBe(1)
+  })
   test('список неизвестен: отказ без кода', async ($, on) => {
     const ran = { n: 0 }, asked = { n: 0 }
     world(on, ran, asked)

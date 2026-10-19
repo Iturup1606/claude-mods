@@ -1,6 +1,6 @@
 {
   "name": "commit-guard",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Before git commit checks the index (.env, keys, ignored files) and runs mirror-skills.ps1 -Check where it exists; before git push and gh pr create checks the repo is private; gh pr merge only after a yes. PowerShell and Bash.",
   "author": { "name": "Igor (AuroKai)" },
   "license": "MIT",

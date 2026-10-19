@@ -312,8 +312,35 @@ function confirmLine(code: string, key: string): string {
   return key.startsWith(BRANCH) ? `удаляй ветку ${code} ${key.slice(BRANCH.length)}` : `удаляй ${code} ${key}`
 }
 
+// Ожидание и подтверждения — свои у каждой сессии (0.2.1): $.store общий для всех сессий, и 19.10.2026 отказ
+// другой сессии вытеснил ожидающий отказ этой (delete-guard.log 11:16:37 и 11:16:54). Ключ: <имя>:<id сессии>.
+async function sessionKey($: EngineInterface, name: string): Promise<string> {
+  let id = 'без-id'
+  try { id = await $.session.id() } catch { /* в тестах без подмены id нет */ }
+  return `${name}:${id}`
+}
+
+async function sget($: EngineInterface, name: string): Promise<unknown> {
+  return $.store.get(await sessionKey($, name))
+}
+
+// Запись своей сессии; заодно стирает пустые и просроченные записи всех сессий и общие ключи 0.2.0.
+async function sput($: EngineInterface, name: string, value: unknown): Promise<void> {
+  const key = await sessionKey($, name)
+  if (value === null) await $.store.delete(key)
+  else await $.store.set(key, value)
+  const now = Date.now()
+  const old = (n: unknown) => typeof n !== 'number' || !(now - n < CONFIRM_TTL_MS)
+  for (const k of await $.store.keys()) {
+    if (k === key || !/^(pending|confirmed)(:|$)/.test(k)) continue
+    const v = await $.store.get(k) as Record<string, unknown> | null | undefined
+    const stale = !v || typeof v !== 'object' || !k.includes(':') || ('at' in v ? old(v.at) : Object.values(v).every(old))
+    if (stale) await $.store.delete(k)
+  }
+}
+
 async function confirmed($: EngineInterface): Promise<Record<string, number>> {
-  const v = await $.store.get('confirmed')
+  const v = await sget($, 'confirmed')
   const out: Record<string, number> = v && typeof v === 'object' ? { ...(v as Record<string, number>) } : {}
   const now = Date.now()
   for (const k of Object.keys(out)) if (!(now - out[k] < CONFIRM_TTL_MS)) delete out[k]
@@ -321,7 +348,7 @@ async function confirmed($: EngineInterface): Promise<Record<string, number>> {
 }
 
 async function pending($: EngineInterface): Promise<Pending | null> {
-  const v = await $.store.get('pending') as Pending | undefined | null
+  const v = await sget($, 'pending') as Pending | undefined | null
   return v && typeof v.code === 'string' && Array.isArray(v.keys) && Date.now() - v.at < CONFIRM_TTL_MS ? { ...v, keys: [...v.keys] } : null
 }
 
@@ -353,13 +380,13 @@ async function gate($: EngineInterface, command: string, shell: Shell): Promise<
   const need = keys.filter(k => ok[k] === undefined)
   if (need.length) {
     const code = newCode()
-    await $.store.set('pending', { code, keys: need, at: Date.now() } satisfies Pending)
+    await sput($, 'pending', { code, keys: need, at: Date.now() } satisfies Pending)
     await guardLog($, `${shell}: отказ, код ${code}, ждёт подтверждения ${need.length} из ${keys.length}; ${command.slice(0, 200)}`)
     $.ui.status(`delete-guard: удаление ждёт подтверждения в чате, код ${code}`)
     return { deny: `delete-guard: удаление только после подтверждения в чате, кнопкам не верю. Код ${code}.\n${summary}\nЧтобы удалить, владелец сам пишет в чат эти строки (код действует только для этого отказа):\n${need.map(k => confirmLine(code, shownAs.get(k) ?? k)).join('\n')}` }
   }
   for (const k of keys) delete ok[k]                                // одноразово: следующая команда снова спросит
-  await $.store.set('confirmed', ok)
+  await sput($, 'confirmed', Object.keys(ok).length ? ok : null)
   await guardLog($, `${shell}: подтверждено в чате, пропускаю; ${command.slice(0, 200)}`)
   $.ui.status('delete-guard: удаление подтверждено в чате')
   return null
@@ -382,8 +409,8 @@ async function acceptLines($: EngineInterface, text: string, kind: string): Prom
     took.push(key)
   }
   if (took.length && p) {
-    await $.store.set('confirmed', ok)
-    await $.store.set('pending', p.keys.length ? p : null)
+    await sput($, 'confirmed', ok)
+    await sput($, 'pending', p.keys.length ? p : null)
   }
   await guardLog($, `чат (origin ${kind}): принято ${took.length}${took.length ? `: ${took.join(' | ')}` : ''}${refused.length ? `; не принято: ${refused.join(' | ')}` : ''}`.slice(0, 600))
 }
