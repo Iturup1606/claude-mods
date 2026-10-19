@@ -1,0 +1,9 @@
+{
+  "name": "backup-guard",
+  "version": "0.1.0",
+  "description": "Before the first edit of an important file in a session (settings, CLAUDE.md, AGENTS.md, skills, rules, maps) copies the original to D:\\MyProject\\claude-backups\\auto\\<date>\\ keeping the folder structure. Edit, Write, NotebookEdit and PowerShell or Bash writes with a visible target. Never deletes or overwrites old backups.",
+  "author": { "name": "Igor (AuroKai)" },
+  "license": "MIT",
+  "keywords": ["backup", "settings", "skills", "rules", "windows", "powershell"],
+  "types": "./types/index.d.ts"
+}

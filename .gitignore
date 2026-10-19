@@ -1,0 +1,25 @@
+# Журналы и сборка
+_logs/
+node_modules/
+*.log
+
+# Секреты: в тестовом стенде commit-guard лежит .env
+.env
+*.env
+
+# Свой git у каждого: клон чужого маркетплейса и тестовые репозитории стендов
+_source/
+_test/delete-repo/
+_test/guard-repo/
+_test/merged-repo/
+_test/merged-seed/
+_test/merged-remote.git/
+_test/merged-wt/
+_test/backup-repo/
+
+# Записи сессий (переписка, большие файлы): только на диске
+_test/*.jsonl
+_audit/*.json
+
+# Типы, которые движок пишет сам при загрузке мода
+**/.claude-plugin/types/

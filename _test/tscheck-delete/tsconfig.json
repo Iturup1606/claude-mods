@@ -1,0 +1,17 @@
+{
+    "compilerOptions":  {
+                            "noEmit":  true,
+                            "skipLibCheck":  true,
+                            "strict":  true,
+                            "moduleResolution":  "Bundler",
+                            "module":  "ESNext",
+                            "lib":  [
+                                        "ES2022"
+                                    ],
+                            "target":  "ES2022"
+                        },
+    "files":  [
+                  "C:/Users/User/AppData/Local/Temp/claude/bundled-skills/2.1.296/268100776746e299e30cc92db893e36e/plugin-authoring/types/claude-code.d.ts",
+                  "D:/claude-mods/mods/delete-guard/hooks/register.ts"
+              ]
+}

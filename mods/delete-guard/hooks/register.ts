@@ -1,0 +1,401 @@
+// delete-guard: сторож удаления (Windows, PowerShell и Bash).
+// Перед Remove-Item (ri, rm, del, erase, rd, rmdir), git rm, git branch -d/-D, git push --delete (и :ветка),
+// git worktree remove и git clean отклоняет команду и пишет: что удаляется, сколько файлов, сколько весит и какие
+// строки «удаляй <цель>» владелец должен сам написать в чат. Без них команда не выполняется. Если цели не
+// посчитать (переменные, маски, конвейер, код внутри другого интерпретатора) — отказ без подтверждения:
+// переписать команду с явными путями. Исключений нет. Сбой проверки блокирует.
+// Внешние программы — списком аргументов через $.process.run, PowerShell с выводом в UTF-8, без bash и sh.
+
+import type { EngineInterface, Register } from 'claude-code'
+
+type Shell = 'PowerShell' | 'Bash'
+type Seg = { text: string; tokens: Tok[]; piped: boolean; dir?: string }
+type Tok = { v: string; raw: string; risky: boolean }
+type Op =
+  | { kind: 'files'; via: string; dir?: string; paths: string[] }
+  | { kind: 'branch'; dir?: string; names: string[]; remoteTracking: boolean }
+  | { kind: 'remote-branch'; dir?: string; remote: string; names: string[] }
+  | { kind: 'worktree'; dir?: string; path: string }
+  | { kind: 'clean'; dir?: string; args: string[] }
+  | { kind: 'unknown'; why: string; text: string }
+
+const FILE_CMDS = new Set(['remove-item', 'ri', 'rm', 'del', 'erase', 'rd', 'rmdir'])
+const CD_CMDS = new Set(['cd', 'chdir', 'set-location', 'sl', 'push-location', 'pushd'])
+const INTERP = new Set(['powershell', 'pwsh', 'cmd', 'bash', 'sh', 'py', 'python', 'python3', 'node'])
+const PS_VALUE_PARAMS = new Set(['-erroraction', '-ea', '-warningaction', '-wa', '-informationaction', '-infa', '-credential', '-stream', '-errorvariable', '-ev', '-outvariable', '-ov'])
+const PS_PATH_PARAMS = new Set(['-path', '-literalpath', '-lp', '-pspath'])
+const PS_MASK_PARAMS = new Set(['-filter', '-include', '-exclude'])
+const DELETE_WORDS = /(^|[\s;&|(`'"])(remove-item|ri|rm|del|erase|rd|rmdir)(\.exe)?(?=[\s;&|)'"]|$)|\[(system\.)?io\.(file|directory)\]::delete|\.delete\(\)|shutil\.rmtree|os\.(remove|unlink|rmdir)|\bunlink(sync)?\(|\brmsync\(|fs\.rm\(|git\s+(branch\s+-[a-z]*[dD]|push\s+.*(--delete|\s:)|worktree\s+remove|clean|rm\b)/i
+
+// Делит команду на части по ; && || | и переводам строк, не трогая кавычки. Помнит, пришла ли часть по конвейеру.
+function segments(command: string): { text: string; piped: boolean }[] {
+  const out: { text: string; piped: boolean }[] = []
+  let cur = '', q = '', piped = false
+  const push = (nextPiped: boolean) => { if (cur.trim()) out.push({ text: cur.trim(), piped }); cur = ''; piped = nextPiped }
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i], two = command.slice(i, i + 2)
+    if (q) { cur += c; if (c === q) q = ''; continue }
+    if (c === '"' || c === "'") { q = c; cur += c; continue }
+    if (two === '&&' || two === '||') { push(false); i++; continue }
+    if (c === ';' || c === '\n' || c === '\r') { push(false); continue }
+    if (c === '|') { push(true); continue }
+    cur += c
+  }
+  push(false)
+  return out
+}
+
+// Разбивает часть на слова с учётом кавычек; запятые вне кавычек делят список путей PowerShell.
+// risky: в слове переменная, маска или выражение, которые сторож посчитать не может.
+function tokens(text: string): Tok[] {
+  const out: Tok[] = []
+  let v = '', raw = '', q = '', risky = false, has = false
+  const flush = () => { if (has) out.push({ v, raw, risky }); v = ''; raw = ''; risky = false; has = false }
+  for (const c of text) {
+    if (q) {
+      raw += c
+      if (c === q) { q = ''; continue }
+      if (q === '"' && (c === '$' || c === '`')) risky = true
+      v += c
+      continue
+    }
+    if (c === '"' || c === "'") { q = c; raw += c; has = true; continue }
+    if (/\s/.test(c)) { flush(); continue }
+    if (c === ',') { flush(); continue }
+    if ('$*?[(@{`'.includes(c)) risky = true
+    v += c; raw += c; has = true
+  }
+  flush()
+  return out
+}
+
+function baseName(word: string): string {
+  const b = word.toLowerCase().replace(/^.*[\\/]/, '')
+  return b.endsWith('.exe') ? b.slice(0, -4) : b
+}
+
+// Разбор одной части в операцию удаления (или null, если удаления нет).
+function parseSegment(seg: Seg, shell: Shell): Op | null {
+  let t = seg.tokens
+  while (t.length && (t[0].v === '&' || t[0].v === '.')) t = t.slice(1)
+  if (!t.length) return null
+  let name = baseName(t[0].v)
+  // cmd /c del ... : разбираем то, что после /c
+  if (name === 'cmd' ) {
+    const k = t.findIndex(x => /^\/[ck]$/i.test(x.v))
+    if (k > 0 && k + 1 < t.length) { t = t.slice(k + 1); name = baseName(t[0].v) }
+  }
+  if (INTERP.has(name)) {
+    return DELETE_WORDS.test(seg.text) ? { kind: 'unknown', why: `удаление внутри ${name}: цели не разобрать`, text: seg.text } : null
+  }
+  if (/\[(system\.)?io\.(file|directory)\]::delete|\.delete\(\)/i.test(seg.text)) {
+    return { kind: 'unknown', why: 'удаление через .NET ([IO.File]::Delete и подобное)', text: seg.text }
+  }
+  if (FILE_CMDS.has(name)) return parseFiles(seg, t.slice(1), name, shell)
+  if (name === 'git') return parseGit(seg, t.slice(1))
+  return null
+}
+
+function parseFiles(seg: Seg, args: Tok[], via: string, shell: Shell): Op {
+  if (seg.piped) return { kind: 'unknown', why: 'цели приходят по конвейеру', text: seg.text }
+  const paths: string[] = []
+  let endOfFlags = false
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i], lower = a.v.toLowerCase()
+    if (!endOfFlags && a.raw === '--') { endOfFlags = true; continue }
+    if (!endOfFlags && a.raw.startsWith('-')) {
+      if (PS_MASK_PARAMS.has(lower)) return { kind: 'unknown', why: `маска ${a.v}`, text: seg.text }
+      if (PS_PATH_PARAMS.has(lower)) { const n = args[++i]; if (!n || n.risky) return { kind: 'unknown', why: 'путь не разобрать', text: seg.text }; paths.push(n.v); continue }
+      if (PS_VALUE_PARAMS.has(lower)) { i++; continue }
+      continue                                  // ключ: -Recurse, -Force, -rf, -Confirm:$false
+    }
+    if (shell === 'PowerShell' && /^\/[a-z]{1,2}$/i.test(a.raw)) continue   // ключи cmd: /s /q /f
+    if (a.risky) return { kind: 'unknown', why: 'в целях переменная, маска или выражение', text: seg.text }
+    paths.push(a.v)
+  }
+  if (!paths.length) return { kind: 'unknown', why: 'не видно, что удаляется', text: seg.text }
+  return { kind: 'files', via, dir: seg.dir, paths }
+}
+
+function parseGit(seg: Seg, args: Tok[]): Op | null {
+  let dir = seg.dir, i = 0
+  while (i < args.length && args[i].raw.startsWith('-')) {
+    const f = args[i].v
+    if (f === '-C') { dir = args[i + 1]?.v; i += 2; continue }
+    if (f === '-c') { i += 2; continue }
+    i++
+  }
+  const sub = args[i]?.v.toLowerCase()
+  const rest = args.slice(i + 1)
+  const flags = rest.filter(x => x.raw.startsWith('-')).map(x => x.v)
+  const plain = rest.filter(x => !x.raw.startsWith('-'))
+  const risky = rest.some(x => x.risky)
+  if (sub === 'branch' && flags.some(f => f === '--delete' || /^-[a-zA-Z]*[dD][a-zA-Z]*$/.test(f))) {
+    if (risky || !plain.length) return { kind: 'unknown', why: 'имена веток не разобрать', text: seg.text }
+    return { kind: 'branch', dir, names: plain.map(x => x.v), remoteTracking: flags.some(f => f === '-r' || f === '--remotes' || /^-[a-zA-Z]*r/.test(f)) }
+  }
+  if (sub === 'push') {
+    const del = flags.some(f => f === '--delete' || f === '-d')
+    const colon = plain.slice(1).filter(x => x.v.startsWith(':'))
+    if (!del && !colon.length) return null
+    if (risky || !plain.length) return { kind: 'unknown', why: 'ветку на сервере не разобрать', text: seg.text }
+    const names = del ? plain.slice(1).map(x => x.v) : colon.map(x => x.v.slice(1))
+    return { kind: 'remote-branch', dir, remote: plain[0].v, names }
+  }
+  if (sub === 'worktree' && plain[0]?.v.toLowerCase() === 'remove') {
+    const p = plain[1]
+    if (!p || p.risky) return { kind: 'unknown', why: 'путь worktree не разобрать', text: seg.text }
+    return { kind: 'worktree', dir, path: p.v }
+  }
+  if (sub === 'clean') {
+    if (flags.some(f => f === '-n' || f === '--dry-run' || /^-[a-zA-Z]*n[a-zA-Z]*$/.test(f))) return null
+    if (risky) return { kind: 'unknown', why: 'в git clean переменная или маска', text: seg.text }
+    return { kind: 'clean', dir, args: rest.map(x => x.v) }
+  }
+  if (sub === 'rm') {
+    if (flags.includes('--cached')) return null       // только убирает из индекса, файлы остаются
+    if (risky || !plain.length) return { kind: 'unknown', why: 'цели git rm не разобрать', text: seg.text }
+    return { kind: 'files', via: 'git rm', dir, paths: plain.map(x => x.v) }
+  }
+  return null
+}
+
+// Вся команда: части, папка на момент каждой части (cd / Set-Location), операции удаления по порядку.
+export function scan(command: string, shell: Shell): Op[] {
+  const ops: Op[] = []
+  let dir: string | undefined
+  for (const s of segments(command)) {
+    const seg: Seg = { ...s, tokens: tokens(s.text), dir }
+    const first = seg.tokens[0] ? baseName(seg.tokens[0].v) : ''
+    if (CD_CMDS.has(first)) {
+      const a = seg.tokens.slice(1).find(x => !x.raw.startsWith('-'))
+      if (a) dir = a.risky ? undefined : a.v
+      continue
+    }
+    const op = parseSegment(seg, shell)
+    if (op) ops.push(op)
+    else if (first !== 'git' && !INTERP.has(first) && DELETE_WORDS.test(seg.text.replace(/"[^"]*"|'[^']*'/g, ' '))) {
+      ops.push({ kind: 'unknown', why: 'похоже на удаление, но разобрать не вышло', text: seg.text })
+    }
+  }
+  return ops
+}
+
+function windowsPath(p: string, home: string): string {
+  let s = p.replace(/^~(?=[\\/]|$)/, home)
+  const m = /^\/([a-zA-Z])(\/.*)?$/.exec(s)              // /d/claude-mods из Git Bash
+  if (m) s = `${m[1].toUpperCase()}:${(m[2] ?? '\\').replace(/\//g, '\\')}`
+  return s
+}
+
+function size(bytes: number): string {
+  const u = ['Б', 'КБ', 'МБ', 'ГБ']
+  let n = bytes, k = 0
+  while (n >= 1024 && k < u.length - 1) { n /= 1024; k++ }
+  return `${k === 0 ? n : n.toFixed(1).replace(/\.0$/, '').replace('.', ',')} ${u[k]}`
+}
+
+function plural(n: number): string {
+  const d10 = n % 10, d100 = n % 100
+  const w = d10 === 1 && d100 !== 11 ? 'файл' : d10 >= 2 && d10 <= 4 && (d100 < 12 || d100 > 14) ? 'файла' : 'файлов'
+  return `${n} ${w}`
+}
+
+type Count = { path: string; kind: 'file' | 'dir' | 'missing'; files: number; bytes: number }
+
+// Сколько файлов и сколько весит: один запуск PowerShell, вывод в UTF-8, пути внутри скрипта как литералы.
+async function count($: EngineInterface, paths: string[], dir?: string): Promise<Count[] | null> {
+  const lit = JSON.stringify(paths).replace(/'/g, "''")
+  const script = [
+    '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+    `$ps = ConvertFrom-Json '${lit}'`,
+    '$out = foreach ($p in $ps) {',
+    '  if (Test-Path -LiteralPath $p) {',
+    '    $i = Get-Item -LiteralPath $p -Force',
+    '    if ($i.PSIsContainer) { $f = @(Get-ChildItem -LiteralPath $p -Recurse -File -Force -ErrorAction SilentlyContinue)',
+    "      [pscustomobject]@{ path = $i.FullName; kind = 'dir'; files = $f.Count; bytes = [long](($f | Measure-Object Length -Sum).Sum) } }",
+    "    else { [pscustomobject]@{ path = $i.FullName; kind = 'file'; files = 1; bytes = [long]$i.Length } }",
+    "  } else { [pscustomobject]@{ path = $p; kind = 'missing'; files = 0; bytes = 0 } }",
+    '}',
+    'ConvertTo-Json -Compress -InputObject @($out)',
+  ].join('\n')
+  try {
+    const r = await $.process.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script], { cwd: dir, timeoutMs: 60000 })
+    if (r.exitCode !== 0) return null
+    const parsed = JSON.parse(r.stdout.trim() || '[]')
+    return (Array.isArray(parsed) ? parsed : [parsed]) as Count[]
+  } catch {
+    return null
+  }
+}
+
+async function git($: EngineInterface, dir: string | undefined, args: string[]) {
+  try { return await $.process.run(['git', ...(dir ? ['-C', dir] : []), ...args], { timeoutMs: 30000 }) } catch { return null }
+}
+
+// Что именно уйдёт: строки для отказа, итог по числу файлов и весу и ключи, которые владелец подтверждает в чате.
+async function describe($: EngineInterface, ops: Op[]): Promise<{ lines: string[]; files: number; bytes: number; unknown: boolean; keys: string[] }> {
+  const home = (await $.env.get('USERPROFILE')) ?? ''
+  const lines: string[] = []
+  const keys: string[] = []
+  let files = 0, bytes = 0, unknown = false
+  const addCounts = (cs: Count[] | null, fallback: string[]) => {
+    if (!cs) { unknown = true; fallback.forEach(p => lines.push(`- ${p} (посчитать не удалось)`)); return }
+    for (const c of cs) {
+      keys.push(c.path)
+      if (c.kind === 'missing') { lines.push(`- ${c.path} (такого пути нет)`); continue }
+      files += c.files; bytes += c.bytes
+      lines.push(c.kind === 'dir' ? `- папка ${c.path}: ${plural(c.files)}, ${size(c.bytes)}` : `- файл ${c.path}: ${size(c.bytes)}`)
+    }
+  }
+  for (const op of ops) {
+    if (op.kind === 'unknown') {
+      unknown = true
+      lines.push(`- СПИСОК НЕИЗВЕСТЕН (${op.why}). Команда целиком: ${op.text.slice(0, 400)}`)
+    } else if (op.kind === 'files') {
+      const ps = op.paths.map(p => windowsPath(p, home))
+      lines.push(`${op.via}:`)
+      addCounts(await count($, ps, op.dir), ps)
+    } else if (op.kind === 'branch') {
+      for (const b of op.names) {
+        keys.push(`ветку ${b}`)
+        const log = await git($, op.dir, ['log', '-1', '--format=%h %cs %s', op.remoteTracking ? `refs/remotes/${b}` : b, '--'])
+        if (!log || log.exitCode !== 0) { lines.push(`- ветка ${b}: не найдена`); continue }
+        const merged = await git($, op.dir, ['merge-base', '--is-ancestor', b, 'HEAD'])
+        lines.push(`- ветка ${b}${op.remoteTracking ? ' (ссылка на удалённую)' : ''}: последний коммит ${log.stdout.trim().slice(0, 80)}; ${merged?.exitCode === 0 ? 'влита в текущую ветку' : 'НЕ влита в текущую ветку'}`)
+      }
+    } else if (op.kind === 'remote-branch') {
+      op.names.forEach(b => { keys.push(`ветку ${op.remote}/${b}`); lines.push(`- ветка ${b} на сервере ${op.remote}`) })
+    } else if (op.kind === 'worktree') {
+      const p = windowsPath(op.path, home)
+      lines.push(`git worktree remove ${p}:`)
+      addCounts(await count($, [p], op.dir), [p])
+      const st = await git($, p, ['status', '--porcelain'])
+      if (st && st.exitCode === 0) lines.push(`  незакоммиченных изменений: ${st.stdout.split(/\r?\n/).filter(Boolean).length}`)
+    } else if (op.kind === 'clean') {
+      const dry = op.args.map(a => /^-[a-zA-Z]+$/.test(a) ? a.replace(/f/g, '') : a).filter(a => a !== '-' && a !== '--force')
+      const r = await git($, op.dir, ['clean', ...dry, '-n'])
+      const list = r && r.exitCode === 0 ? r.stdout.split(/\r?\n/).map(l => l.replace(/^Would remove /, '').trim()).filter(Boolean) : null
+      lines.push('git clean:')
+      if (!list) { unknown = true; lines.push('- список не получить (git clean -n не сработал)') }
+      else if (!list.length) lines.push('- удалять нечего')
+      else addCounts(await count($, list, op.dir), list)
+    }
+  }
+  return { lines, files, bytes, unknown, keys }
+}
+
+// Подтверждение в чате (2026-10-19): в VS Code вопрос $.ui.ask трижды вернул «Удалить», хотя владелец собирался
+// нажать «Отмена» (delete-guard.log: 10:21, 10:40, 10:47, последний за 4151 мс). Кнопкам больше не верим.
+// Отказ показывает одноразовый код из 4 цифр, новый на каждую попытку, и строки «удаляй <код> <путь>»
+// («удаляй ветку <код> <имя>» для веток). Засчитывается только строка из сообщения человека (origin.kind из
+// HUMAN_ORIGINS) с кодом последнего отказа; принятая цель уходит из ожидания, так что повтор той же строки
+// ничего не даёт. Подтверждение пропускает одну команду и живёт CONFIRM_TTL_MS.
+// Всё пишется в D:\claude-mods\_logs\delete-guard.log.
+const MOD = 'delete-guard'
+const CONFIRM_TTL_MS = 10 * 60 * 1000
+const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'sdk'])   // sdk: так может прийти сообщение из VS Code, kind пишется в журнал
+const CONFIRM_LINE = /^\s*удаляй\s+(ветку\s+)?(\d{4})\s+(.+?)\s*$/gimu
+const BRANCH = 'ветку '
+
+type Pending = { code: string; keys: string[]; at: number }
+
+function norm(key: string): string {
+  return key.trim().replace(/^['"«]+|['"»]+$/g, '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+}
+
+function newCode(): string {
+  return String(Math.floor(Math.random() * 10000)).padStart(4, '0')
+}
+
+function confirmLine(code: string, key: string): string {
+  return key.startsWith(BRANCH) ? `удаляй ветку ${code} ${key.slice(BRANCH.length)}` : `удаляй ${code} ${key}`
+}
+
+async function confirmed($: EngineInterface): Promise<Record<string, number>> {
+  const v = await $.store.get('confirmed')
+  const out: Record<string, number> = v && typeof v === 'object' ? { ...(v as Record<string, number>) } : {}
+  const now = Date.now()
+  for (const k of Object.keys(out)) if (!(now - out[k] < CONFIRM_TTL_MS)) delete out[k]
+  return out
+}
+
+async function pending($: EngineInterface): Promise<Pending | null> {
+  const v = await $.store.get('pending') as Pending | undefined | null
+  return v && typeof v.code === 'string' && Array.isArray(v.keys) && Date.now() - v.at < CONFIRM_TTL_MS ? { ...v, keys: [...v.keys] } : null
+}
+
+async function guardLog($: EngineInterface, line: string) {
+  let surf = '?'
+  try { surf = (await $.session.surfaces()).join(',') || 'нет' } catch { /* в тестах поверхностей нет */ }
+  const text = `${new Date().toISOString()} [${surf}] ${line}\r\n`
+  const ps = "[Console]::InputEncoding = [Text.Encoding]::UTF8; New-Item -ItemType Directory -Force -Path 'D:\\claude-mods\\_logs' | Out-Null; " +
+    `[Console]::In.ReadToEnd() | Add-Content -LiteralPath 'D:\\claude-mods\\_logs\\${MOD}.log' -Encoding UTF8 -NoNewline`
+  try { await $.process.run(['powershell.exe', '-NoProfile', '-Command', ps], { stdin: text, timeoutMs: 15000 }) } catch { /* журнал не обязателен */ }
+}
+
+// Отказ с причиной или null, если удаления нет либо владелец подтвердил в чате каждую цель.
+async function gate($: EngineInterface, command: string, shell: Shell): Promise<{ deny: string } | null> {
+  const ops = scan(command, shell)
+  if (!ops.length) return null
+  const d = await describe($, ops)
+  const shown = d.lines.slice(0, 14).concat(d.lines.length > 14 ? [`… и ещё ${d.lines.length - 14} строк`] : [])
+  const hasFiles = ops.some(o => o.kind === 'files' || o.kind === 'worktree' || o.kind === 'clean')
+  const summary = `${shown.join('\n').slice(0, 1700)}${hasFiles && !d.unknown ? `\nИтого: ${plural(d.files)}, ${size(d.bytes)}.` : ''}`
+  if (d.unknown) {
+    await guardLog($, `${shell}: список неизвестен, отказ; ${command.slice(0, 200)}`)
+    return { deny: `delete-guard: ${summary}\nСписок неизвестен, подтвердить нельзя. Перепиши команду: явные пути, без переменных, масок и конвейера.` }
+  }
+  const shownAs = new Map(d.keys.map(k => [norm(k), k]))           // в строке путь как в списке, сравнение без регистра
+  const keys = [...shownAs.keys()]
+  if (!keys.length) return null                                     // удалять нечего: git clean без файлов
+  const ok = await confirmed($)
+  const need = keys.filter(k => ok[k] === undefined)
+  if (need.length) {
+    const code = newCode()
+    await $.store.set('pending', { code, keys: need, at: Date.now() } satisfies Pending)
+    await guardLog($, `${shell}: отказ, код ${code}, ждёт подтверждения ${need.length} из ${keys.length}; ${command.slice(0, 200)}`)
+    $.ui.status(`delete-guard: удаление ждёт подтверждения в чате, код ${code}`)
+    return { deny: `delete-guard: удаление только после подтверждения в чате, кнопкам не верю. Код ${code}.\n${summary}\nЧтобы удалить, владелец сам пишет в чат эти строки (код действует только для этого отказа):\n${need.map(k => confirmLine(code, shownAs.get(k) ?? k)).join('\n')}` }
+  }
+  for (const k of keys) delete ok[k]                                // одноразово: следующая команда снова спросит
+  await $.store.set('confirmed', ok)
+  await guardLog($, `${shell}: подтверждено в чате, пропускаю; ${command.slice(0, 200)}`)
+  $.ui.status('delete-guard: удаление подтверждено в чате')
+  return null
+}
+
+// Строки подтверждения из сообщения: принятые цели переходят из ожидания в подтверждённые.
+async function acceptLines($: EngineInterface, text: string, kind: string): Promise<void> {
+  const lines = [...text.matchAll(CONFIRM_LINE)]
+  if (!lines.length) return
+  const human = HUMAN_ORIGINS.has(kind)
+  const p = await pending($)
+  const ok = await confirmed($)
+  const took: string[] = [], refused: string[] = []
+  for (const m of lines) {
+    const key = norm((m[1] ? BRANCH : '') + m[3])
+    const why = !human ? 'не человек' : !p ? 'нет ожидающего отказа' : m[2] !== p.code ? `код ${m[2]} не тот` : !p.keys.includes(key) ? 'этой цели нет в отказе' : ''
+    if (why || !p) { refused.push(`${m[2]} ${key} (${why})`); continue }
+    ok[key] = Date.now()
+    p.keys = p.keys.filter(k => k !== key)
+    took.push(key)
+  }
+  if (took.length && p) {
+    await $.store.set('confirmed', ok)
+    await $.store.set('pending', p.keys.length ? p : null)
+  }
+  await guardLog($, `чат (origin ${kind}): принято ${took.length}${took.length ? `: ${took.join(' | ')}` : ''}${refused.length ? `; не принято: ${refused.join(' | ')}` : ''}`.slice(0, 600))
+}
+
+export const register: Register = on => {
+  on('tool.call', { tool: 'PowerShell' }, async ($, e, next) => (await gate($, e.command, 'PowerShell')) ?? next(e))
+    .catch(($, e, next) => next.called ? next(e) : { deny: 'delete-guard: проверка упала, удаление не пропускаю' })
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => (await gate($, e.command, 'Bash')) ?? next(e))
+    .catch(($, e, next) => next.called ? next(e) : { deny: 'delete-guard: проверка упала, удаление не пропускаю' })
+  // Строки «удаляй <код> <цель>» из сообщения человека. Сообщение не меняет; сбой здесь не мешает сообщению дойти.
+  on('prompt.submit', async ($, e, next) => {
+    await acceptLines($, e.text, e.origin?.kind ?? 'нет')
+    return next(e)
+  }).catch(($, e, next) => next(e))
+}

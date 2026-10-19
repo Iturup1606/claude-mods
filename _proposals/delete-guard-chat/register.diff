@@ -1,0 +1,178 @@
+﻿diff --git a/D:/claude-mods/mods/delete-guard/hooks/register.ts b/D:/claude-mods/_proposals/delete-guard-chat/register.ts
+index a1640b7..18054a1 100644
+--- a/D:/claude-mods/mods/delete-guard/hooks/register.ts
++++ b/D:/claude-mods/_proposals/delete-guard-chat/register.ts
+@@ -1,9 +1,9 @@
+ // delete-guard: сторож удаления (Windows, PowerShell и Bash).
+ // Перед Remove-Item (ri, rm, del, erase, rd, rmdir), git rm, git branch -d/-D, git push --delete (и :ветка),
+-// git worktree remove и git clean останавливает команду и спрашивает в диалоге: что удаляется, сколько файлов,
+-// сколько весит, кнопки «Удалить» и «Отмена». Без «да» команда не выполняется. Если цели не посчитать
+-// (переменные, маски, конвейер, код внутри другого интерпретатора), диалог показывает команду целиком с
+-// пометкой «список неизвестен». Спросить некого (claude -p) — блок. Исключений нет. Сбой проверки блокирует.
++// git worktree remove и git clean отклоняет команду и пишет: что удаляется, сколько файлов, сколько весит и какие
++// строки «удаляй <цель>» владелец должен сам написать в чат. Без них команда не выполняется. Если цели не
++// посчитать (переменные, маски, конвейер, код внутри другого интерпретатора) — отказ без подтверждения:
++// переписать команду с явными путями. Исключений нет. Сбой проверки блокирует.
+ // Внешние программы — списком аргументов через $.process.run, PowerShell с выводом в UTF-8, без bash и sh.
+ 
+ import type { EngineInterface, Register } from 'claude-code'
+@@ -233,14 +233,16 @@ async function git($: EngineInterface, dir: string | undefined, args: string[])
+   try { return await $.process.run(['git', ...(dir ? ['-C', dir] : []), ...args], { timeoutMs: 30000 }) } catch { return null }
+ }
+ 
+-// Что именно уйдёт: строки для диалога и итог по числу файлов и весу.
+-async function describe($: EngineInterface, ops: Op[]): Promise<{ lines: string[]; files: number; bytes: number; unknown: boolean }> {
++// Что именно уйдёт: строки для отказа, итог по числу файлов и весу и ключи, которые владелец подтверждает в чате.
++async function describe($: EngineInterface, ops: Op[]): Promise<{ lines: string[]; files: number; bytes: number; unknown: boolean; keys: string[] }> {
+   const home = (await $.env.get('USERPROFILE')) ?? ''
+   const lines: string[] = []
++  const keys: string[] = []
+   let files = 0, bytes = 0, unknown = false
+   const addCounts = (cs: Count[] | null, fallback: string[]) => {
+     if (!cs) { unknown = true; fallback.forEach(p => lines.push(`- ${p} (посчитать не удалось)`)); return }
+     for (const c of cs) {
++      keys.push(c.path)
+       if (c.kind === 'missing') { lines.push(`- ${c.path} (такого пути нет)`); continue }
+       files += c.files; bytes += c.bytes
+       lines.push(c.kind === 'dir' ? `- папка ${c.path}: ${plural(c.files)}, ${size(c.bytes)}` : `- файл ${c.path}: ${size(c.bytes)}`)
+@@ -256,13 +258,14 @@ async function describe($: EngineInterface, ops: Op[]): Promise<{ lines: string[
+       addCounts(await count($, ps, op.dir), ps)
+     } else if (op.kind === 'branch') {
+       for (const b of op.names) {
++        keys.push(`ветку ${b}`)
+         const log = await git($, op.dir, ['log', '-1', '--format=%h %cs %s', op.remoteTracking ? `refs/remotes/${b}` : b, '--'])
+         if (!log || log.exitCode !== 0) { lines.push(`- ветка ${b}: не найдена`); continue }
+         const merged = await git($, op.dir, ['merge-base', '--is-ancestor', b, 'HEAD'])
+         lines.push(`- ветка ${b}${op.remoteTracking ? ' (ссылка на удалённую)' : ''}: последний коммит ${log.stdout.trim().slice(0, 80)}; ${merged?.exitCode === 0 ? 'влита в текущую ветку' : 'НЕ влита в текущую ветку'}`)
+       }
+     } else if (op.kind === 'remote-branch') {
+-      op.names.forEach(b => lines.push(`- ветка ${b} на сервере ${op.remote}`))
++      op.names.forEach(b => { keys.push(`ветку ${op.remote}/${b}`); lines.push(`- ветка ${b} на сервере ${op.remote}`) })
+     } else if (op.kind === 'worktree') {
+       const p = windowsPath(op.path, home)
+       lines.push(`git worktree remove ${p}:`)
+@@ -279,14 +282,27 @@ async function describe($: EngineInterface, ops: Op[]): Promise<{ lines: string[
+       else addCounts(await count($, list, op.dir), list)
+     }
+   }
+-  return { lines, files, bytes, unknown }
++  return { lines, files, bytes, unknown, keys }
+ }
+ 
+-// Защита вопроса (2026-10-19): в VS Code 2.1.301 вопрос стража закрылся ответом «Удалить» без окна у владельца.
+-// Поэтому: «Отмена» первой кнопкой, «Удалить» сравнивается точно, ответ быстрее GUARD_MIN_ASK_MS (по умолчанию
+-// 3000 мс) не принимается, каждый вопрос и решение о разрешении для него пишутся в D:\claude-mods\_logs\delete-guard.log.
++// Подтверждение в чате (2026-10-19): в VS Code вопрос $.ui.ask трижды вернул «Удалить», хотя владелец хотел
++// «Отмена» (delete-guard.log: 10:21, 10:40, 10:47, последний за 4151 мс). Кнопкам больше не верим. Команда
++// удаления отклоняется, пока владелец сам не напишет в чат «удаляй <цель>» на каждую цель. Подтверждение
++// одноразовое, живёт CONFIRM_TTL_MS и принимается только из сообщения человека (origin.kind из HUMAN_ORIGINS).
++// Всё пишется в D:\claude-mods\_logs\delete-guard.log.
+ const MOD = 'delete-guard'
+-const YES = 'Удалить', NO = 'Отмена'
++const CONFIRM_TTL_MS = 10 * 60 * 1000
++const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'sdk'])   // sdk: так приходит сообщение из VS Code; проверить по журналу
++const CONFIRM_LINE = /^\s*удаляй\s+(.+?)\s*$/gimu
++
++function norm(key: string): string {
++  return key.trim().replace(/^['"«]+|['"»]+$/g, '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
++}
++
++async function confirmed($: EngineInterface): Promise<Record<string, number>> {
++  const v = await $.store.get('confirm')
++  return v && typeof v === 'object' ? { ...(v as Record<string, number>) } : {}
++}
+ 
+ async function guardLog($: EngineInterface, line: string) {
+   let surf = '?'
+@@ -297,44 +313,32 @@ async function guardLog($: EngineInterface, line: string) {
+   try { await $.process.run(['powershell.exe', '-NoProfile', '-Command', ps], { stdin: text, timeoutMs: 15000 }) } catch { /* журнал не обязателен */ }
+ }
+ 
+-async function minAskMs($: EngineInterface): Promise<number> {
+-  const v = ((await $.env.get('GUARD_MIN_ASK_MS')) ?? '').trim()
+-  return v !== '' && Number.isFinite(Number(v)) ? Number(v) : 3000
+-}
+-
+-// Отказ с причиной или null, если удаления нет либо владелец сам нажал «Удалить».
++// Отказ с причиной или null, если удаления нет либо владелец подтвердил в чате каждую цель.
+ async function gate($: EngineInterface, command: string, shell: Shell): Promise<{ deny: string } | null> {
+   const ops = scan(command, shell)
+   if (!ops.length) return null
+   const d = await describe($, ops)
+   const shown = d.lines.slice(0, 14).concat(d.lines.length > 14 ? [`… и ещё ${d.lines.length - 14} строк`] : [])
+   const hasFiles = ops.some(o => o.kind === 'files' || o.kind === 'worktree' || o.kind === 'clean')
+-  const tail = d.unknown ? 'Часть списка неизвестна, проверь команду. Удалить?'
+-    : hasFiles ? `Итого: ${plural(d.files)}, ${size(d.bytes)}. Удалить?` : 'Удалить?'
+-  const summary = `${shown.join('\n').slice(0, 1700)}\n${tail}`
+-  const minMs = await minAskMs($)
+-  const started = Date.now()
+-  let answer = ''
+-  try {
+-    answer = await $.ui.ask(summary, { options: [NO, YES], header: 'Удаление' })
+-  } catch (err) {
+-    await guardLog($, `${shell}: вопрос отклонён (${String(err).slice(0, 120)}) за ${Date.now() - started} мс; ${command.slice(0, 200)}`)
+-    $.ui.status('delete-guard: удаление остановлено, спросить некого')
+-    return { deny: `delete-guard: удаление только после «да», а спросить здесь некого. ${summary}` }
+-  }
+-  const ms = Date.now() - started
+-  await guardLog($, `${shell}: ответ ${JSON.stringify(answer)} за ${ms} мс (порог ${minMs}); ${command.slice(0, 200)}`)
+-  if (ms < minMs) {
+-    $.ui.toast(`delete-guard: ответ пришёл за ${ms} мс, без человека. Ничего не удалено`, { timeoutMs: 8000 })
+-    return { deny: `delete-guard: ответ «${answer}» пришёл за ${ms} мс, так быстро человек не отвечает: окно не дошло до владельца. Ничего не удалено. ${summary}` }
++  const summary = `${shown.join('\n').slice(0, 1700)}${hasFiles && !d.unknown ? `\nИтого: ${plural(d.files)}, ${size(d.bytes)}.` : ''}`
++  if (d.unknown) {
++    await guardLog($, `${shell}: список неизвестен, отказ; ${command.slice(0, 200)}`)
++    return { deny: `delete-guard: ${summary}\nСписок неизвестен, подтвердить нельзя. Перепиши команду: явные пути, без переменных, масок и конвейера.` }
+   }
+-  if (answer === YES) {
+-    $.ui.status('delete-guard: удаление разрешено')
+-    return null
++  if (!d.keys.length) return null                                   // удалять нечего: git clean без файлов
++  const store = await confirmed($)
++  const now = Date.now()
++  const need = d.keys.filter(k => !(now - (store[norm(k)] ?? 0) < CONFIRM_TTL_MS))
++  if (need.length) {
++    await guardLog($, `${shell}: ждёт подтверждения в чате (${need.length} из ${d.keys.length}); ${command.slice(0, 200)}`)
++    $.ui.status('delete-guard: удаление ждёт «удаляй» в чате')
++    return { deny: `delete-guard: удаление только после подтверждения в чате, кнопкам не верю.\n${summary}\nЧтобы удалить, владелец сам пишет в чат, каждую строку отдельно:\n${need.map(k => `удаляй ${k}`).join('\n')}` }
+   }
+-  $.ui.status('delete-guard: удаление отменено')
+-  $.ui.toast('delete-guard: удаление отменено, ничего не удалено', { timeoutMs: 6000 })
+-  return { deny: `delete-guard: удаление отменено владельцем. ${summary}` }
++  for (const k of d.keys) delete store[norm(k)]                    // одноразово: второй раз снова спросит
++  await $.store.set('confirm', store)
++  await guardLog($, `${shell}: подтверждено в чате, пропускаю; ${command.slice(0, 200)}`)
++  $.ui.status('delete-guard: удаление подтверждено в чате')
++  return null
+ }
+ 
+ export const register: Register = on => {
+@@ -342,11 +346,21 @@ export const register: Register = on => {
+     .catch(($, e, next) => next.called ? next(e) : { deny: 'delete-guard: проверка упала, удаление не пропускаю' })
+   on('tool.call', { tool: 'Bash' }, async ($, e, next) => (await gate($, e.command, 'Bash')) ?? next(e))
+     .catch(($, e, next) => next.called ? next(e) : { deny: 'delete-guard: проверка упала, удаление не пропускаю' })
+-  // Только журнал: какое решение о разрешении правила и режим сессии приняли для вопроса этого мода. Ничего не меняет.
+-  on('tool.check', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+-    const r = await next(e)
+-    const origin = (next as unknown as { origin?: { plugin?: string } }).origin?.plugin ?? ''
+-    if (origin.includes(MOD)) await guardLog($, `tool.check AskUserQuestion: decision=${r?.decision} reason=${JSON.stringify(r?.reason ?? '')} rule=${r?.rule ?? ''}`)
+-    return r
+-  })
++  // Строки «удаляй <цель>» из сообщения человека: запоминает цель на CONFIRM_TTL_MS. Сообщение не меняет.
++  on('prompt.submit', async ($, e, next) => {
++    const keys = [...e.text.matchAll(CONFIRM_LINE)].map(m => norm(m[1]))
++    if (keys.length) {
++      const kind = e.origin?.kind ?? 'нет'
++      const human = HUMAN_ORIGINS.has(kind)
++      if (human) {
++        const store = await confirmed($)
++        const now = Date.now()
++        for (const k of Object.keys(store)) if (now - store[k] >= CONFIRM_TTL_MS) delete store[k]
++        for (const k of keys) store[k] = now
++        await $.store.set('confirm', store)
++      }
++      await guardLog($, `чат (origin ${kind}): «удаляй» ${human ? 'принято' : 'НЕ принято, не человек'}: ${keys.join(' | ').slice(0, 300)}`)
++    }
++    return next(e)
++  }).catch(($, e, next) => next(e))
+ }

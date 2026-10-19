@@ -1,0 +1,31 @@
+{
+  "name": "igor-local-mods",
+  "owner": { "name": "Igor (AuroKai)" },
+  "metadata": { "description": "Local mods built in D:\\claude-mods" },
+  "plugins": [
+    {
+      "name": "commit-guard",
+      "source": "./mods/commit-guard",
+      "description": "Before git commit checks the index and runs mirror-skills.ps1 -Check where it exists; before push and gh pr create checks the repo is private; gh pr merge only after a yes.",
+      "category": "productivity"
+    },
+    {
+      "name": "delete-guard",
+      "source": "./mods/delete-guard",
+      "description": "Before any deletion (files, folders, branches, worktrees, git clean) shows what goes, how many files and how big, and asks Delete or Cancel. No yes, no deletion.",
+      "category": "productivity"
+    },
+    {
+      "name": "backup-guard",
+      "source": "./mods/backup-guard",
+      "description": "Before the first edit of an important file in a session (settings, CLAUDE.md, AGENTS.md, skills, rules, maps) copies the original to D:\\MyProject\\claude-backups\\auto\\<date>\\. Never deletes or overwrites old backups.",
+      "category": "productivity"
+    },
+    {
+      "name": "merged-cleanup",
+      "source": "./mods/merged-cleanup",
+      "description": "/merged <PR number>: checks the PR is MERGED and its branch merged into main, shows what goes, deletes the worktree and branch after a yes and appends a line to changes.md.",
+      "category": "productivity"
+    }
+  ]
+}

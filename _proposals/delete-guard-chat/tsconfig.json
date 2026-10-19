@@ -1,0 +1,4 @@
+{
+  "compilerOptions": { "noEmit": true, "skipLibCheck": true, "strict": true, "moduleResolution": "Bundler", "module": "ESNext", "lib": ["ES2022"], "target": "ES2022" },
+  "files": ["D:/claude-mods/_test/ask-answerer/.claude-plugin/types/claude-code/index.d.ts", "D:/claude-mods/_proposals/delete-guard-chat/register.ts"]
+}

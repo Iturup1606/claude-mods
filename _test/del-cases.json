@@ -1,0 +1,6 @@
+{
+  "file": "Remove-Item drop.txt",
+  "folder": "rd /s /q old-dir",
+  "branch": "git branch -D test-branch",
+  "list": "Get-ChildItem"
+}

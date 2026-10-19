@@ -1,0 +1,5 @@
+{
+  "name": "ask-answerer",
+  "version": "0.1.0",
+  "description": "TEST ONLY: answers AskUserQuestion with the label in TEST_ASK_ANSWER. Loaded with --plugin-dir in test runs, never installed."
+}

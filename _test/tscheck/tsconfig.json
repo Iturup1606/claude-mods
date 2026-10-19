@@ -1,0 +1,20 @@
+{
+    "compilerOptions":  {
+                            "lib":  [
+                                        "ES2022"
+                                    ],
+                            "moduleResolution":  "Bundler",
+                            "jsx":  "react",
+                            "strict":  true,
+                            "jsxFactory":  "h",
+                            "target":  "ES2022",
+                            "skipLibCheck":  true,
+                            "noEmit":  true,
+                            "module":  "ESNext",
+                            "jsxFragmentFactory":  "Fragment"
+                        },
+    "files":  [
+                  "C:/Users/User/AppData/Local/Temp/claude/bundled-skills/2.1.296/268100776746e299e30cc92db893e36e/plugin-authoring/types/claude-code.d.ts",
+                  "D:/claude-mods/mods/commit-guard/hooks/register.ts"
+              ]
+}

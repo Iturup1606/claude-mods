@@ -1,0 +1,1161 @@
+﻿ .../mods-chat => claude-mods/mods}/delete-guard/.claude-plugin/plugin.json  |   2 +-
+ .../auto/2026-10-19/mods-chat => claude-mods/mods}/delete-guard/README.md   |   8 +-
+ .../mods-chat => claude-mods/mods}/delete-guard/hooks/register.ts           | 145 ++++++++++++++++++++++-----------
+ .../mods-chat => claude-mods/mods}/delete-guard/tests/delete-guard.test.ts  | 157 ++++++++++++++++++++++++------------
+ 4 files changed, 208 insertions(+), 104 deletions(-)
+diff --git a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/delete-guard/.claude-plugin/plugin.json b/D:/claude-mods/mods/delete-guard/.claude-plugin/plugin.json
+index db76570..c1e8b77 100644
+--- a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/delete-guard/.claude-plugin/plugin.json
++++ b/D:/claude-mods/mods/delete-guard/.claude-plugin/plugin.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "delete-guard",
+-  "version": "0.1.2",
++  "version": "0.2.0",
+   "description": "Before any deletion (Remove-Item, del, rd, rm, git rm, git branch -d/-D, git push --delete, git worktree remove, git clean) shows what goes, how many files and how big, and asks Delete or Cancel. No yes, no deletion. PowerShell and Bash.",
+   "author": { "name": "Igor (AuroKai)" },
+   "license": "MIT",
+diff --git a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/delete-guard/README.md b/D:/claude-mods/mods/delete-guard/README.md
+index 0cd19b2..1c6ee51 100644
+--- a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/delete-guard/README.md
++++ b/D:/claude-mods/mods/delete-guard/README.md
+@@ -2,19 +2,19 @@
+ 
+ Сторож удаления для Claude Code на Windows (без WSL). Только модуль `hooks/register.ts`, без bash и sh скриптов. Ловит команды в инструментах PowerShell и Bash. Исключений нет: спрашивает про всё.
+ 
+-| Что ловит | Что показывает в диалоге |
++| Что ловит | Что показывает в отказе |
+ |---|---|
+ | `Remove-Item` и сокращения (`ri`, `rm`, `del`, `erase`, `rd`, `rmdir`), `cmd /c del`, `git rm` (кроме `--cached`) | каждый путь: файл с весом или папка с числом файлов и весом; итог |
+ | `git branch -d/-D/--delete` | ветка, её последний коммит, влита ли в текущую ветку |
+ | `git push … --delete`, `git push … :ветка` | ветка на сервере |
+ | `git worktree remove <путь>` | папка worktree с числом файлов и незакоммиченными изменениями |
+ | `git clean` (кроме `-n`) | список из `git clean -n` с числом файлов и весом |
+-| переменные, маски, конвейер, `[IO.File]::Delete`, удаление внутри `py`, `node`, `powershell -Command`, `cmd` | «СПИСОК НЕИЗВЕСТЕН» и команда целиком |
++| переменные, маски, конвейер, `[IO.File]::Delete`, удаление внутри `py`, `node`, `powershell -Command`, `cmd` | «СПИСОК НЕИЗВЕСТЕН», команда целиком; подтвердить нельзя, только переписать команду с явными путями |
+ 
+-Кнопки диалога: «Удалить» и «Отмена» (ответ «да», набранный в поле «Другое», тоже считается согласием). Без «да» команда не выполняется. В `claude -p` спросить некого: всегда блок, список виден в ответе инструмента. Папка берётся из команды (`git -C`, `cd` / `Set-Location` перед удалением), иначе папка сессии. Сбой самой проверки блокирует команду.
++Подтверждение (с 0.2.0) — строкой в чате, кнопок нет. Кнопкам `$.ui.ask` в VS Code не доверяем: 19.10.2026 вопрос трижды вернул «Удалить», хотя владелец собирался нажать «Отмена». Команда удаления получает отказ: список, код из 4 цифр (новый на каждую попытку) и строки для чата, по одной на цель: `удаляй <код> <путь>`, для веток `удаляй ветку <код> <имя>`. Засчитывается только строка из сообщения человека (`origin.kind` composer, bridge или sdk; не мод и не фоновая задача) с кодом последнего отказа; путь сравнивается без учёта регистра и вида слэшей. Потом та же команда проходит один раз; подтверждение живёт 10 минут. Журнал: `D:\claude-mods\_logs\delete-guard.log` (код, `origin.kind` сообщения, что принято и почему нет). Папка берётся из команды (`git -C`, `cd` / `Set-Location` перед удалением), иначе папка сессии. Сбой самой проверки блокирует команду.
+ 
+ Не видит: удаление внутри файла скрипта (`powershell -File x.ps1`, `py script.py`), удаление сторонними программами, корзину и проводник.
+ 
+-Проверка: `claude plugin validate`, `claude plugin test D:\claude-mods\mods\delete-guard` (11 тестов: разбор команд, «Удалить», «Отмена», «спросить некого»), живые прогоны `D:\claude-mods\_test\run-del.ps1 <file|folder|branch|list>` в `D:\claude-mods\_test\delete-repo` (команды в `_test\del-cases.json`).
++Проверка: `claude plugin validate`, `claude plugin test D:\claude-mods\mods\delete-guard` (20 тестов: разбор команд; код, строка с кодом, без кода, старый код, другой путь, строка от мода и фоновой задачи, один раз, ветка, список неизвестен), живые прогоны `D:\claude-mods\_test\run-del.ps1 <file|folder|branch|list>` в `D:\claude-mods\_test\delete-repo` (команды в `_test\del-cases.json`).
+ 
+ После правки кода: поднять `version` в `.claude-plugin\plugin.json`, `claude plugin marketplace update igor-local-mods`, `claude plugin update delete-guard@igor-local-mods`.
+diff --git a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/delete-guard/hooks/register.ts b/D:/claude-mods/mods/delete-guard/hooks/register.ts
+index a1640b7..20db343 100644
+--- a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/delete-guard/hooks/register.ts
++++ b/D:/claude-mods/mods/delete-guard/hooks/register.ts
+@@ -1,9 +1,9 @@
+ // delete-guard: сторож удаления (Windows, PowerShell и Bash).
+ // Перед Remove-Item (ri, rm, del, erase, rd, rmdir), git rm, git branch -d/-D, git push --delete (и :ветка),
+-// git worktree remove и git clean останавливает команду и спрашивает в диалоге: что удаляется, сколько файлов,
+-// сколько весит, кнопки «Удалить» и «Отмена». Без «да» команда не выполняется. Если цели не посчитать
+-// (переменные, маски, конвейер, код внутри другого интерпретатора), диалог показывает команду целиком с
+-// пометкой «список неизвестен». Спросить некого (claude -p) — блок. Исключений нет. Сбой проверки блокирует.
++// git worktree remove и git clean отклоняет команду и пишет: что удаляется, сколько файлов, сколько весит и какие
++// строки «удаляй <цель>» владелец должен сам написать в чат. Без них команда не выполняется. Если цели не
++// посчитать (переменные, маски, конвейер, код внутри другого интерпретатора) — отказ без подтверждения:
++// переписать команду с явными путями. Исключений нет. Сбой проверки блокирует.
+ // Внешние программы — списком аргументов через $.process.run, PowerShell с выводом в UTF-8, без bash и sh.
+ 
+ import type { EngineInterface, Register } from 'claude-code'
+@@ -233,14 +233,16 @@ async function git($: EngineInterface, dir: string | undefined, args: string[])
+   try { return await $.process.run(['git', ...(dir ? ['-C', dir] : []), ...args], { timeoutMs: 30000 }) } catch { return null }
+ }
+ 
+-// Что именно уйдёт: строки для диалога и итог по числу файлов и весу.
+-async function describe($: EngineInterface, ops: Op[]): Promise<{ lines: string[]; files: number; bytes: number; unknown: boolean }> {
++// Что именно уйдёт: строки для отказа, итог по числу файлов и весу и ключи, которые владелец подтверждает в чате.
++async function describe($: EngineInterface, ops: Op[]): Promise<{ lines: string[]; files: number; bytes: number; unknown: boolean; keys: string[] }> {
+   const home = (await $.env.get('USERPROFILE')) ?? ''
+   const lines: string[] = []
++  const keys: string[] = []
+   let files = 0, bytes = 0, unknown = false
+   const addCounts = (cs: Count[] | null, fallback: string[]) => {
+     if (!cs) { unknown = true; fallback.forEach(p => lines.push(`- ${p} (посчитать не удалось)`)); return }
+     for (const c of cs) {
++      keys.push(c.path)
+       if (c.kind === 'missing') { lines.push(`- ${c.path} (такого пути нет)`); continue }
+       files += c.files; bytes += c.bytes
+       lines.push(c.kind === 'dir' ? `- папка ${c.path}: ${plural(c.files)}, ${size(c.bytes)}` : `- файл ${c.path}: ${size(c.bytes)}`)
+@@ -256,13 +258,14 @@ async function describe($: EngineInterface, ops: Op[]): Promise<{ lines: string[
+       addCounts(await count($, ps, op.dir), ps)
+     } else if (op.kind === 'branch') {
+       for (const b of op.names) {
++        keys.push(`ветку ${b}`)
+         const log = await git($, op.dir, ['log', '-1', '--format=%h %cs %s', op.remoteTracking ? `refs/remotes/${b}` : b, '--'])
+         if (!log || log.exitCode !== 0) { lines.push(`- ветка ${b}: не найдена`); continue }
+         const merged = await git($, op.dir, ['merge-base', '--is-ancestor', b, 'HEAD'])
+         lines.push(`- ветка ${b}${op.remoteTracking ? ' (ссылка на удалённую)' : ''}: последний коммит ${log.stdout.trim().slice(0, 80)}; ${merged?.exitCode === 0 ? 'влита в текущую ветку' : 'НЕ влита в текущую ветку'}`)
+       }
+     } else if (op.kind === 'remote-branch') {
+-      op.names.forEach(b => lines.push(`- ветка ${b} на сервере ${op.remote}`))
++      op.names.forEach(b => { keys.push(`ветку ${op.remote}/${b}`); lines.push(`- ветка ${b} на сервере ${op.remote}`) })
+     } else if (op.kind === 'worktree') {
+       const p = windowsPath(op.path, home)
+       lines.push(`git worktree remove ${p}:`)
+@@ -279,14 +282,48 @@ async function describe($: EngineInterface, ops: Op[]): Promise<{ lines: string[
+       else addCounts(await count($, list, op.dir), list)
+     }
+   }
+-  return { lines, files, bytes, unknown }
++  return { lines, files, bytes, unknown, keys }
+ }
+ 
+-// Защита вопроса (2026-10-19): в VS Code 2.1.301 вопрос стража закрылся ответом «Удалить» без окна у владельца.
+-// Поэтому: «Отмена» первой кнопкой, «Удалить» сравнивается точно, ответ быстрее GUARD_MIN_ASK_MS (по умолчанию
+-// 3000 мс) не принимается, каждый вопрос и решение о разрешении для него пишутся в D:\claude-mods\_logs\delete-guard.log.
++// Подтверждение в чате (2026-10-19): в VS Code вопрос $.ui.ask трижды вернул «Удалить», хотя владелец собирался
++// нажать «Отмена» (delete-guard.log: 10:21, 10:40, 10:47, последний за 4151 мс). Кнопкам больше не верим.
++// Отказ показывает одноразовый код из 4 цифр, новый на каждую попытку, и строки «удаляй <код> <путь>»
++// («удаляй ветку <код> <имя>» для веток). Засчитывается только строка из сообщения человека (origin.kind из
++// HUMAN_ORIGINS) с кодом последнего отказа; принятая цель уходит из ожидания, так что повтор той же строки
++// ничего не даёт. Подтверждение пропускает одну команду и живёт CONFIRM_TTL_MS.
++// Всё пишется в D:\claude-mods\_logs\delete-guard.log.
+ const MOD = 'delete-guard'
+-const YES = 'Удалить', NO = 'Отмена'
++const CONFIRM_TTL_MS = 10 * 60 * 1000
++const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'sdk'])   // sdk: так может прийти сообщение из VS Code, kind пишется в журнал
++const CONFIRM_LINE = /^\s*удаляй\s+(ветку\s+)?(\d{4})\s+(.+?)\s*$/gimu
++const BRANCH = 'ветку '
++
++type Pending = { code: string; keys: string[]; at: number }
++
++function norm(key: string): string {
++  return key.trim().replace(/^['"«]+|['"»]+$/g, '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
++}
++
++function newCode(): string {
++  return String(Math.floor(Math.random() * 10000)).padStart(4, '0')
++}
++
++function confirmLine(code: string, key: string): string {
++  return key.startsWith(BRANCH) ? `удаляй ветку ${code} ${key.slice(BRANCH.length)}` : `удаляй ${code} ${key}`
++}
++
++async function confirmed($: EngineInterface): Promise<Record<string, number>> {
++  const v = await $.store.get('confirmed')
++  const out: Record<string, number> = v && typeof v === 'object' ? { ...(v as Record<string, number>) } : {}
++  const now = Date.now()
++  for (const k of Object.keys(out)) if (!(now - out[k] < CONFIRM_TTL_MS)) delete out[k]
++  return out
++}
++
++async function pending($: EngineInterface): Promise<Pending | null> {
++  const v = await $.store.get('pending') as Pending | undefined | null
++  return v && typeof v.code === 'string' && Array.isArray(v.keys) && Date.now() - v.at < CONFIRM_TTL_MS ? { ...v, keys: [...v.keys] } : null
++}
+ 
+ async function guardLog($: EngineInterface, line: string) {
+   let surf = '?'
+@@ -297,44 +334,58 @@ async function guardLog($: EngineInterface, line: string) {
+   try { await $.process.run(['powershell.exe', '-NoProfile', '-Command', ps], { stdin: text, timeoutMs: 15000 }) } catch { /* журнал не обязателен */ }
+ }
+ 
+-async function minAskMs($: EngineInterface): Promise<number> {
+-  const v = ((await $.env.get('GUARD_MIN_ASK_MS')) ?? '').trim()
+-  return v !== '' && Number.isFinite(Number(v)) ? Number(v) : 3000
+-}
+-
+-// Отказ с причиной или null, если удаления нет либо владелец сам нажал «Удалить».
++// Отказ с причиной или null, если удаления нет либо владелец подтвердил в чате каждую цель.
+ async function gate($: EngineInterface, command: string, shell: Shell): Promise<{ deny: string } | null> {
+   const ops = scan(command, shell)
+   if (!ops.length) return null
+   const d = await describe($, ops)
+   const shown = d.lines.slice(0, 14).concat(d.lines.length > 14 ? [`… и ещё ${d.lines.length - 14} строк`] : [])
+   const hasFiles = ops.some(o => o.kind === 'files' || o.kind === 'worktree' || o.kind === 'clean')
+-  const tail = d.unknown ? 'Часть списка неизвестна, проверь команду. Удалить?'
+-    : hasFiles ? `Итого: ${plural(d.files)}, ${size(d.bytes)}. Удалить?` : 'Удалить?'
+-  const summary = `${shown.join('\n').slice(0, 1700)}\n${tail}`
+-  const minMs = await minAskMs($)
+-  const started = Date.now()
+-  let answer = ''
+-  try {
+-    answer = await $.ui.ask(summary, { options: [NO, YES], header: 'Удаление' })
+-  } catch (err) {
+-    await guardLog($, `${shell}: вопрос отклонён (${String(err).slice(0, 120)}) за ${Date.now() - started} мс; ${command.slice(0, 200)}`)
+-    $.ui.status('delete-guard: удаление остановлено, спросить некого')
+-    return { deny: `delete-guard: удаление только после «да», а спросить здесь некого. ${summary}` }
++  const summary = `${shown.join('\n').slice(0, 1700)}${hasFiles && !d.unknown ? `\nИтого: ${plural(d.files)}, ${size(d.bytes)}.` : ''}`
++  if (d.unknown) {
++    await guardLog($, `${shell}: список неизвестен, отказ; ${command.slice(0, 200)}`)
++    return { deny: `delete-guard: ${summary}\nСписок неизвестен, подтвердить нельзя. Перепиши команду: явные пути, без переменных, масок и конвейера.` }
+   }
+-  const ms = Date.now() - started
+-  await guardLog($, `${shell}: ответ ${JSON.stringify(answer)} за ${ms} мс (порог ${minMs}); ${command.slice(0, 200)}`)
+-  if (ms < minMs) {
+-    $.ui.toast(`delete-guard: ответ пришёл за ${ms} мс, без человека. Ничего не удалено`, { timeoutMs: 8000 })
+-    return { deny: `delete-guard: ответ «${answer}» пришёл за ${ms} мс, так быстро человек не отвечает: окно не дошло до владельца. Ничего не удалено. ${summary}` }
++  const shownAs = new Map(d.keys.map(k => [norm(k), k]))           // в строке путь как в списке, сравнение без регистра
++  const keys = [...shownAs.keys()]
++  if (!keys.length) return null                                     // удалять нечего: git clean без файлов
++  const ok = await confirmed($)
++  const need = keys.filter(k => ok[k] === undefined)
++  if (need.length) {
++    const code = newCode()
++    await $.store.set('pending', { code, keys: need, at: Date.now() } satisfies Pending)
++    await guardLog($, `${shell}: отказ, код ${code}, ждёт подтверждения ${need.length} из ${keys.length}; ${command.slice(0, 200)}`)
++    $.ui.status(`delete-guard: удаление ждёт подтверждения в чате, код ${code}`)
++    return { deny: `delete-guard: удаление только после подтверждения в чате, кнопкам не верю. Код ${code}.\n${summary}\nЧтобы удалить, владелец сам пишет в чат эти строки (код действует только для этого отказа):\n${need.map(k => confirmLine(code, shownAs.get(k) ?? k)).join('\n')}` }
+   }
+-  if (answer === YES) {
+-    $.ui.status('delete-guard: удаление разрешено')
+-    return null
++  for (const k of keys) delete ok[k]                                // одноразово: следующая команда снова спросит
++  await $.store.set('confirmed', ok)
++  await guardLog($, `${shell}: подтверждено в чате, пропускаю; ${command.slice(0, 200)}`)
++  $.ui.status('delete-guard: удаление подтверждено в чате')
++  return null
++}
++
++// Строки подтверждения из сообщения: принятые цели переходят из ожидания в подтверждённые.
++async function acceptLines($: EngineInterface, text: string, kind: string): Promise<void> {
++  const lines = [...text.matchAll(CONFIRM_LINE)]
++  if (!lines.length) return
++  const human = HUMAN_ORIGINS.has(kind)
++  const p = await pending($)
++  const ok = await confirmed($)
++  const took: string[] = [], refused: string[] = []
++  for (const m of lines) {
++    const key = norm((m[1] ? BRANCH : '') + m[3])
++    const why = !human ? 'не человек' : !p ? 'нет ожидающего отказа' : m[2] !== p.code ? `код ${m[2]} не тот` : !p.keys.includes(key) ? 'этой цели нет в отказе' : ''
++    if (why || !p) { refused.push(`${m[2]} ${key} (${why})`); continue }
++    ok[key] = Date.now()
++    p.keys = p.keys.filter(k => k !== key)
++    took.push(key)
++  }
++  if (took.length && p) {
++    await $.store.set('confirmed', ok)
++    await $.store.set('pending', p.keys.length ? p : null)
+   }
+-  $.ui.status('delete-guard: удаление отменено')
+-  $.ui.toast('delete-guard: удаление отменено, ничего не удалено', { timeoutMs: 6000 })
+-  return { deny: `delete-guard: удаление отменено владельцем. ${summary}` }
++  await guardLog($, `чат (origin ${kind}): принято ${took.length}${took.length ? `: ${took.join(' | ')}` : ''}${refused.length ? `; не принято: ${refused.join(' | ')}` : ''}`.slice(0, 600))
+ }
+ 
+ export const register: Register = on => {
+@@ -342,11 +393,9 @@ export const register: Register = on => {
+     .catch(($, e, next) => next.called ? next(e) : { deny: 'delete-guard: проверка упала, удаление не пропускаю' })
+   on('tool.call', { tool: 'Bash' }, async ($, e, next) => (await gate($, e.command, 'Bash')) ?? next(e))
+     .catch(($, e, next) => next.called ? next(e) : { deny: 'delete-guard: проверка упала, удаление не пропускаю' })
+-  // Только журнал: какое решение о разрешении правила и режим сессии приняли для вопроса этого мода. Ничего не меняет.
+-  on('tool.check', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+-    const r = await next(e)
+-    const origin = (next as unknown as { origin?: { plugin?: string } }).origin?.plugin ?? ''
+-    if (origin.includes(MOD)) await guardLog($, `tool.check AskUserQuestion: decision=${r?.decision} reason=${JSON.stringify(r?.reason ?? '')} rule=${r?.rule ?? ''}`)
+-    return r
+-  })
++  // Строки «удаляй <код> <цель>» из сообщения человека. Сообщение не меняет; сбой здесь не мешает сообщению дойти.
++  on('prompt.submit', async ($, e, next) => {
++    await acceptLines($, e.text, e.origin?.kind ?? 'нет')
++    return next(e)
++  }).catch(($, e, next) => next(e))
+ }
+diff --git a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/delete-guard/tests/delete-guard.test.ts b/D:/claude-mods/mods/delete-guard/tests/delete-guard.test.ts
+index 76f5198..285e580 100644
+--- a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/delete-guard/tests/delete-guard.test.ts
++++ b/D:/claude-mods/mods/delete-guard/tests/delete-guard.test.ts
+@@ -1,5 +1,5 @@
+-// Тесты delete-guard: разбор команд и решение по ответу в диалоге. Диск не трогается:
+-// подсчёт файлов ($.process.run) и переменные окружения подменены, «инструмент» PowerShell — хук теста.
++// Тесты delete-guard: разбор команд и подтверждение строкой с кодом в чате. Диск не трогается:
++// подсчёт файлов ($.process.run), переменные и $.store подменены, «инструмент» PowerShell — хук теста.
+ import { describe, expect, mock, test } from 'claude-code/testing'
+ import type { On } from 'claude-code'
+ import { scan } from '../hooks/register'
+@@ -44,76 +44,131 @@ describe('разбор команд', () => {
+   })
+ })
+ 
+-// Мир под плагином: подсчёт файлов, переменные, ответ в диалоге и сам «инструмент».
+-// minAskMs: порог «ответил человек». '0' — заглушка отвечает мгновенно и считается человеком; undefined — порог по умолчанию.
+-function world(on: On, answer: string | null, ran: { n: number }, asked: { n: number; q: string; labels?: string[] }, minAskMs: string | undefined = '0') {
+-  mock.env(on, minAskMs === undefined ? { USERPROFILE: 'C:\\Users\\T' } : { USERPROFILE: 'C:\\Users\\T', GUARD_MIN_ASK_MS: minAskMs })
++// Мир под плагином: подсчёт файлов, переменные, хранилище, «инструмент» и низ для сообщений из чата.
++// Кнопок нет: подтверждение — строка «удаляй <код> <путь>» в сообщении, код берётся из отказа.
++function world(on: On, ran: { n: number }, asked: { n: number }) {
++  mock.env(on, { USERPROFILE: 'C:\\Users\\T' })
++  mock.store(on)
+   on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify([{ path: 'D:\\t\\a.txt', kind: 'file', files: 1, bytes: 2048 }]), stderr: '' } }))
+   on('tool.call', { tool: 'AskUserQuestion' }, ($, e) => {
+     asked.n++
+-    asked.q = e.questions[0].question
+-    asked.labels = e.questions[0].options.map((o: { label: string }) => o.label)
+-    if (answer === null) return { deny: 'нет панели' }
+-    return { result: { questions: e.questions, answers: { [e.questions[0].question]: answer } } }
++    return { result: { questions: e.questions, answers: { [e.questions[0].question]: 'Удалить' } } }
+   })
+   on('tool.call', { tool: 'PowerShell' }, () => {
+     ran.n++
+     return { result: { stdout: 'ok', stderr: '', interrupted: false } }
+   })
++  on('prompt.submit', (_$, e) => ({ text: e.text }))
+ }
+ 
+-describe('решение по диалогу', () => {
+-  test('Get-ChildItem проходит без вопроса', async ($, on) => {
+-    const ran = { n: 0 }, asked = { n: 0, q: '' }
+-    world(on, 'Удалить', ran, asked)
++type Origin = { kind: 'composer' } | { kind: 'task-notification' } | { kind: 'plugin'; name: string; asUser?: true }
++type Eng = {
++  tool: { call: (i: { tool: 'PowerShell'; command: string }) => Promise<unknown> }
++  prompt: { submit: (i: { text: string; wait: boolean; origin: Origin }) => Promise<unknown> }
++}
++const DEL = 'Remove-Item D:\\t\\a.txt'
++const say = ($: Eng, text: string, origin: Origin = { kind: 'composer' }) => $.prompt.submit({ text, wait: false, origin })
++const codeOf = (r: unknown) => /Код (\d{4})/.exec(JSON.stringify(r))?.[1] ?? ''
++
++describe('подтверждение в чате', () => {
++  test('Get-ChildItem проходит без отказа', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
+     await $.tool.call({ tool: 'PowerShell', command: 'Get-ChildItem D:\\t' })
+-    expect(asked.n).toBe(0)
+     expect(ran.n).toBe(1)
+   })
+-  test('«Отмена»: команда не выполняется, в вопросе список', async ($, on) => {
+-    const ran = { n: 0 }, asked = { n: 0, q: '' }
+-    world(on, 'Отмена', ran, asked)
+-    const r = await $.tool.call({ tool: 'PowerShell', command: 'Remove-Item D:\\t\\a.txt' })
+-    expect(asked.n).toBe(1)
+-    expect(asked.q).toContain('D:\\t\\a.txt')
+-    expect(asked.q).toContain('2 КБ')
++  test('без строки: отказ с кодом, списком и строкой подтверждения, кнопок нет', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
++    const r = await $.tool.call({ tool: 'PowerShell', command: DEL })
++    const code = codeOf(r)
++    expect(code).toMatch(/^\d{4}$/)
++    expect(JSON.stringify(r)).toContain('2 КБ')
++    expect(JSON.stringify(r)).toContain(`удаляй ${code} D:\\\\t\\\\a.txt`)
+     expect(ran.n).toBe(0)
+-    expect(JSON.stringify(r)).toContain('удаление отменено')
++    expect(asked.n).toBe(0)
+   })
+-  test('«Удалить»: команда выполняется', async ($, on) => {
+-    const ran = { n: 0 }, asked = { n: 0, q: '' }
+-    world(on, 'Удалить', ran, asked)
+-    await $.tool.call({ tool: 'PowerShell', command: 'Remove-Item D:\\t\\a.txt' })
+-    expect(asked.n).toBe(1)
++  test('строка с кодом от человека: команда выполняется', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
++    const code = codeOf(await $.tool.call({ tool: 'PowerShell', command: DEL }))
++    await say($, `удаляй ${code} D:\\t\\a.txt`)
++    await $.tool.call({ tool: 'PowerShell', command: DEL })
+     expect(ran.n).toBe(1)
+   })
+-  test('«Отмена» первой кнопкой', async ($, on) => {
+-    const ran = { n: 0 }, asked: { n: number; q: string; labels?: string[] } = { n: 0, q: '' }
+-    world(on, 'Отмена', ran, asked)
+-    await $.tool.call({ tool: 'PowerShell', command: 'Remove-Item D:\\t\\a.txt' })
+-    expect(asked.labels?.[0]).toBe('Отмена')
+-  })
+-  for (const a of ['да', 'Да', '']) {
+-    test(`ответ ${JSON.stringify(a)} (текст из «Other» или пустой): отказ`, async ($, on) => {
+-      const ran = { n: 0 }, asked = { n: 0, q: '' }
+-      world(on, a, ran, asked)
+-      await $.tool.call({ tool: 'PowerShell', command: 'Remove-Item D:\\t\\a.txt' })
++  test('путь в другом регистре и в кавычках тоже засчитывается', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
++    const code = codeOf(await $.tool.call({ tool: 'PowerShell', command: DEL }))
++    await say($, `Понял.\nУдаляй ${code} "d:/T/A.txt"`)
++    await $.tool.call({ tool: 'PowerShell', command: DEL })
++    expect(ran.n).toBe(1)
++  })
++  test('строка без кода: отказ', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
++    await $.tool.call({ tool: 'PowerShell', command: DEL })
++    await say($, 'удаляй D:\\t\\a.txt')
++    await $.tool.call({ tool: 'PowerShell', command: DEL })
++    expect(ran.n).toBe(0)
++  })
++  test('старый код (из прошлого отказа): отказ', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
++    const old = codeOf(await $.tool.call({ tool: 'PowerShell', command: DEL }))
++    let fresh = old
++    while (fresh === old) fresh = codeOf(await $.tool.call({ tool: 'PowerShell', command: DEL }))
++    await say($, `удаляй ${old} D:\\t\\a.txt`)
++    await $.tool.call({ tool: 'PowerShell', command: DEL })
++    expect(ran.n).toBe(0)
++  })
++  test('чужой код (не тот путь): отказ', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
++    const code = codeOf(await $.tool.call({ tool: 'PowerShell', command: DEL }))
++    await say($, `удаляй ${code} D:\\t\\b.txt`)
++    await $.tool.call({ tool: 'PowerShell', command: DEL })
++    expect(ran.n).toBe(0)
++  })
++  for (const origin of [{ kind: 'plugin', name: 'other-mod' }, { kind: 'plugin', name: 'other-mod', asUser: true }, { kind: 'task-notification' }] as Origin[]) {
++    test(`строка с верным кодом, но от ${JSON.stringify(origin)}: отказ`, async ($, on) => {
++      const ran = { n: 0 }, asked = { n: 0 }
++      world(on, ran, asked)
++      const code = codeOf(await $.tool.call({ tool: 'PowerShell', command: DEL }))
++      await say($, `удаляй ${code} D:\\t\\a.txt`, origin)
++      await $.tool.call({ tool: 'PowerShell', command: DEL })
+       expect(ran.n).toBe(0)
+     })
+   }
+-  test('мгновенный ответ «Удалить» без человека: блок', async ($, on) => {
+-    const ran = { n: 0 }, asked = { n: 0, q: '' }
+-    world(on, 'Удалить', ran, asked, '3000')
+-    const r = await $.tool.call({ tool: 'PowerShell', command: 'Remove-Item D:\\t\\a.txt' })
+-    expect(asked.n).toBe(1)
+-    expect(ran.n).toBe(0)
+-    expect(JSON.stringify(r)).toContain('так быстро человек не отвечает')
++  test('подтверждение работает один раз: вторая команда и повтор той же строки — отказ', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
++    const code = codeOf(await $.tool.call({ tool: 'PowerShell', command: DEL }))
++    await say($, `удаляй ${code} D:\\t\\a.txt`)
++    await $.tool.call({ tool: 'PowerShell', command: DEL })
++    expect(ran.n).toBe(1)
++    await $.tool.call({ tool: 'PowerShell', command: DEL })
++    expect(ran.n).toBe(1)
++    await say($, `удаляй ${code} D:\\t\\a.txt`)
++    await $.tool.call({ tool: 'PowerShell', command: DEL })
++    expect(ran.n).toBe(1)
++  })
++  test('ветка: строка «удаляй ветку <код> <имя>»', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
++    const r = await $.tool.call({ tool: 'PowerShell', command: 'git branch -D feature-x' })
++    const code = codeOf(r)
++    expect(JSON.stringify(r)).toContain(`удаляй ветку ${code} feature-x`)
++    await say($, `удаляй ветку ${code} feature-x`)
++    await $.tool.call({ tool: 'PowerShell', command: 'git branch -D feature-x' })
++    expect(ran.n).toBe(1)
+   })
+-  test('спросить некого: блок', async ($, on) => {
+-    const ran = { n: 0 }, asked = { n: 0, q: '' }
+-    world(on, null, ran, asked)
+-    const r = await $.tool.call({ tool: 'PowerShell', command: 'Remove-Item D:\\t\\a.txt' })
++  test('список неизвестен: отказ без кода', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
++    const r = await $.tool.call({ tool: 'PowerShell', command: 'Remove-Item $target' })
++    expect(codeOf(r)).toBe('')
++    expect(JSON.stringify(r)).toContain('подтвердить нельзя')
+     expect(ran.n).toBe(0)
+-    expect(JSON.stringify(r)).toContain('спросить здесь некого')
+   })
+ })
+
+ .../mods-chat => claude-mods/mods}/commit-guard/.claude-plugin/plugin.json  |   2 +-
+ .../auto/2026-10-19/mods-chat => claude-mods/mods}/commit-guard/README.md   |   6 +-
+ .../mods-chat => claude-mods/mods}/commit-guard/hooks/register.ts           |  99 ++++++++++++++++++++---------
+ .../mods-chat => claude-mods/mods}/commit-guard/tests/commit-guard.test.ts  | 122 +++++++++++++++++++++++++-----------
+ 4 files changed, 162 insertions(+), 67 deletions(-)
+diff --git a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/commit-guard/.claude-plugin/plugin.json b/D:/claude-mods/mods/commit-guard/.claude-plugin/plugin.json
+index 04c8a9e..90c8016 100644
+--- a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/commit-guard/.claude-plugin/plugin.json
++++ b/D:/claude-mods/mods/commit-guard/.claude-plugin/plugin.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "commit-guard",
+-  "version": "0.1.2",
++  "version": "0.2.0",
+   "description": "Before git commit checks the index (.env, keys, ignored files) and runs mirror-skills.ps1 -Check where it exists; before git push and gh pr create checks the repo is private; gh pr merge only after a yes. PowerShell and Bash.",
+   "author": { "name": "Igor (AuroKai)" },
+   "license": "MIT",
+diff --git a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/commit-guard/README.md b/D:/claude-mods/mods/commit-guard/README.md
+index be66e41..eb7a2a7 100644
+--- a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/commit-guard/README.md
++++ b/D:/claude-mods/mods/commit-guard/README.md
+@@ -7,10 +7,12 @@
+ | `git commit` | в индексе нет `.env` (кроме `.env.example`, `.sample`, `.template`, `.dist`), нет файлов из `.gitignore`, нет ключей (`sk-…`, `gh?_…`, `api_key=…`, `context_dev_api_key=…`); если в корне репозитория есть `scripts\mirror-skills.ps1` (agent-rules), то `mirror-skills.ps1 -Check` должен вернуть 0 | команда не выполняется, причина в ответе, в строке статуса и всплывашке |
+ | `git add …` и `git commit` в одной команде, `git commit -a` | страж не видит, что попадёт в коммит | блок: сначала `git add` отдельной командой |
+ | `git push`, `gh pr create` | `gh repo view --json isPrivate` = true | блок: репозиторий публичный или приватность не проверить |
+-| `gh pr merge` | ваше «Да, мерджить» в диалоге | без «да» блок; в `claude -p` спросить некого, поэтому всегда блок |
++| `gh pr merge <номер>` | ваша строка `вливай <код> <номер>` в чате (с 0.2.0, кнопок нет) | блок с кодом из 4 цифр; без номера PR в команде блок без кода |
++
++Подтверждение мерджа (с 0.2.0): кнопкам `$.ui.ask` в VS Code не доверяем (19.10.2026 вопрос стража трижды вернул «Удалить» вместо «Отмены»). Отказ показывает код, новый на каждую попытку, и строку `вливай <код> <номер>`. Засчитывается только строка из сообщения человека (`origin.kind` composer, bridge или sdk; не мод и не фоновая задача) с кодом последнего отказа. Подтверждение пропускает один мердж и живёт 10 минут. Журнал: `D:\claude-mods\_logs\commit-guard.log` (код, `origin.kind` сообщения, принято или нет).
+ 
+ Папка, где проверять, берётся из команды (`git -C <папка>`, `cd` / `Set-Location` перед git), иначе папка сессии. Сбой самой проверки блокирует команду, а не пропускает её.
+ 
+ Установлен из локального маркетплейса `D:\claude-mods` (`igor-local-mods`): `claude plugin install commit-guard@igor-local-mods`. После правки кода: поднять `version` в `.claude-plugin\plugin.json`, затем `claude plugin marketplace update igor-local-mods` и `claude plugin update commit-guard@igor-local-mods`, перезапустить Claude Code.
+ 
+-Проверка: `claude plugin validate D:\claude-mods\mods\commit-guard`; тесты на `D:\claude-mods\_test\guard-repo` скриптом `D:\claude-mods\_test\run-test.ps1`.
++Проверка: `claude plugin validate D:\claude-mods\mods\commit-guard`, `claude plugin test D:\claude-mods\mods\commit-guard` (12 тестов: номер PR, код, без кода, старый код, чужой номер, строка от мода и фоновой задачи, один раз); живые тесты на `D:\claude-mods\_test\guard-repo` скриптом `D:\claude-mods\_test\run-test.ps1`.
+diff --git a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/commit-guard/hooks/register.ts b/D:/claude-mods/mods/commit-guard/hooks/register.ts
+index 87f820a..8f9678e 100644
+--- a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/commit-guard/hooks/register.ts
++++ b/D:/claude-mods/mods/commit-guard/hooks/register.ts
+@@ -2,7 +2,7 @@
+ // Перед `git commit`: в индексе нет .env, файлов из .gitignore и ключей; там, где в корне репозитория есть
+ // scripts\mirror-skills.ps1 (agent-rules), он же с -Check должен вернуть 0.
+ // Перед `git push` и `gh pr create`: репозиторий приватный (`gh repo view --json isPrivate`).
+-// `gh pr merge` идёт только после «да» в диалоге. Внешние программы запускаются списком аргументов
++// `gh pr merge <номер>` идёт только после строки «вливай <код> <номер>» в чате. Внешние программы запускаются списком аргументов
+ // ($.process.run), без bash и sh. Сбой самой проверки блокирует команду (.catch), а не пропускает её.
+ 
+ import type { EngineInterface, Register } from 'claude-code'
+@@ -97,10 +97,39 @@ async function checkPrivate($: EngineInterface, f: Found): Promise<Verdict> {
+   return { ok: false, reason: v === 'false' ? 'репозиторий публичный' : `gh ответил непонятно: ${v.slice(0, 80)}` }
+ }
+ 
+-// Защита вопроса (2026-10-19): в VS Code 2.1.301 вопрос delete-guard закрылся ответом «Удалить» без окна у владельца.
+-// Поэтому: «Отмена» первой кнопкой, «Влить» сравнивается точно, ответ быстрее GUARD_MIN_ASK_MS (по умолчанию
+-// 3000 мс) не принимается, каждый вопрос и решение о разрешении для него пишутся в D:\claude-mods\_logs\commit-guard.log.
++// Подтверждение мерджа в чате (2026-10-19): в VS Code вопрос $.ui.ask delete-guard трижды вернул «Удалить», хотя
++// владелец собирался нажать «Отмена». Кнопкам больше не верим. Отказ показывает одноразовый код из 4 цифр, новый
++// на каждую попытку, и строку «вливай <код> <номер PR>». Засчитывается только строка из сообщения человека
++// (origin.kind из HUMAN_ORIGINS) с кодом последнего отказа; подтверждение пропускает один мердж и живёт
++// CONFIRM_TTL_MS. Всё пишется в D:\claude-mods\_logs\commit-guard.log.
+ const MOD = 'commit-guard'
++const CONFIRM_TTL_MS = 10 * 60 * 1000
++const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
++const CONFIRM_LINE = /^\s*вливай\s+(\d{4})\s+#?(\d+)\s*$/gimu
++const GH_VALUE_FLAGS = new Set(['-R', '--repo', '-t', '--subject', '-b', '--body', '-F', '--body-file', '-A', '--author-email', '--match-head-commit'])
++
++type Pending = { code: string; pr: string; at: number }
++
++function newCode(): string {
++  return String(Math.floor(Math.random() * 10000)).padStart(4, '0')
++}
++
++// Номер PR из `gh pr merge <номер|ссылка> ...`; ветка или пусто — null.
++export function prNumber(line: string): string | null {
++  const words = (line.replace(/^[\s\S]*?\bmerge\b/i, '').match(/"[^"]*"|'[^']*'|[^\s;&|]+/g) ?? [])
++  for (let i = 0; i < words.length; i++) {
++    const w = words[i]
++    if (w.startsWith('-')) { if (GH_VALUE_FLAGS.has(w)) i++; continue }
++    const m = /^#?(\d+)$/.exec(w) ?? /\/pull\/(\d+)/.exec(w)
++    return m ? m[1] : null
++  }
++  return null
++}
++
++async function readStore<T>($: EngineInterface, key: string): Promise<T | null> {
++  const v = await $.store.get(key) as (T & { at: number }) | null | undefined
++  return v && typeof v === 'object' && Date.now() - v.at < CONFIRM_TTL_MS ? { ...v } : null
++}
+ 
+ async function guardLog($: EngineInterface, line: string) {
+   let surf = '?'
+@@ -111,27 +140,41 @@ async function guardLog($: EngineInterface, line: string) {
+   try { await $.process.run(['powershell.exe', '-NoProfile', '-Command', ps], { stdin: text, timeoutMs: 15000 }) } catch { /* журнал не обязателен */ }
+ }
+ 
+-async function minAskMs($: EngineInterface): Promise<number> {
+-  const v = ((await $.env.get('GUARD_MIN_ASK_MS')) ?? '').trim()
+-  return v !== '' && Number.isFinite(Number(v)) ? Number(v) : 3000
++async function checkMerge($: EngineInterface, f: Found, command: string): Promise<Verdict> {
++  const what = command.slice(f.at).split(/[;\n]|&&|\|\|/)[0].trim().slice(0, 200)
++  const pr = prNumber(what)
++  if (!pr) {
++    await guardLog($, `merge: отказ, в команде нет номера PR; ${what}`)
++    return { ok: false, reason: 'в команде нет номера PR: напиши gh pr merge <номер>, тогда спрошу подтверждение' }
++  }
++  const ok = await readStore<{ pr: string; at: number }>($, 'confirmed')
++  if (ok && ok.pr === pr) {
++    await $.store.set('confirmed', null)                          // одноразово: следующий мердж снова спросит
++    await guardLog($, `merge: PR #${pr} подтверждён в чате, пропускаю; ${what}`)
++    return { ok: true, note: `мердж PR #${pr} подтверждён в чате` }
++  }
++  const code = newCode()
++  await $.store.set('pending', { code, pr, at: Date.now() } satisfies Pending)
++  await guardLog($, `merge: отказ, код ${code}, PR #${pr}; ${what}`)
++  return { ok: false, reason: `мердж только после подтверждения в чате, кнопкам не верю. Код ${code}. Чтобы влить PR #${pr}, владелец сам пишет в чат строку (код действует только для этого отказа):\nвливай ${code} ${pr}` }
+ }
+ 
+-async function checkMerge($: EngineInterface, f: Found, command: string): Promise<Verdict> {
+-  const yes = 'Влить', no = 'Отмена'
+-  const what = command.slice(f.at, f.at + 120).trim()
+-  const minMs = await minAskMs($)
+-  const started = Date.now()
+-  let answer = ''
+-  try {
+-    answer = await $.ui.ask(`Влить PR? ${what}`, { options: [no, yes], header: 'Мердж' })
+-  } catch (err) {
+-    await guardLog($, `merge: вопрос отклонён (${String(err).slice(0, 120)}) за ${Date.now() - started} мс; ${what}`)
+-    return { ok: false, reason: 'мердж только после «Влить» на панели, а спросить здесь некого' }
++// Строка «вливай <код> <номер>» из сообщения: с кодом последнего отказа и от человека — PR подтверждён.
++async function acceptLines($: EngineInterface, text: string, kind: string): Promise<void> {
++  const lines = [...text.matchAll(CONFIRM_LINE)]
++  if (!lines.length) return
++  const human = HUMAN_ORIGINS.has(kind)
++  const p = await readStore<Pending>($, 'pending')
++  const notes: string[] = []
++  for (const m of lines) {
++    const why = !human ? 'не человек' : !p ? 'нет ожидающего отказа' : m[1] !== p.code ? `код ${m[1]} не тот` : m[2] !== p.pr ? `в отказе PR #${p.pr}, а не #${m[2]}` : ''
++    if (why || !p) { notes.push(`не принято ${m[1]} #${m[2]} (${why})`); continue }
++    await $.store.set('confirmed', { pr: p.pr, at: Date.now() })
++    await $.store.set('pending', null)
++    notes.push(`принято: PR #${p.pr}`)
++    break
+   }
+-  const ms = Date.now() - started
+-  await guardLog($, `merge: ответ ${JSON.stringify(answer)} за ${ms} мс (порог ${minMs}); ${what}`)
+-  if (ms < minMs) return { ok: false, reason: `ответ «${answer}» пришёл за ${ms} мс, так быстро человек не отвечает: окно не дошло до владельца. Мердж не пропускаю` }
+-  return answer === yes ? { ok: true, note: 'мердж подтверждён' } : { ok: false, reason: 'мердж без «Влить» не пропускаю' }
++  await guardLog($, `чат (origin ${kind}): ${notes.join('; ')}`.slice(0, 600))
+ }
+ 
+ async function guard($: EngineInterface, command: string): Promise<Verdict | null> {
+@@ -166,11 +209,9 @@ export const register: Register = on => {
+     .catch(($, e, next) => next.called ? next(e) : { deny: 'commit-guard: проверка упала, команду не пропускаю' })
+   on('tool.call', { tool: 'Bash' }, async ($, e, next) => (await gate($, e.command)) ?? next(e))
+     .catch(($, e, next) => next.called ? next(e) : { deny: 'commit-guard: проверка упала, команду не пропускаю' })
+-  // Только журнал: какое решение о разрешении правила и режим сессии приняли для вопроса этого мода. Ничего не меняет.
+-  on('tool.check', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+-    const r = await next(e)
+-    const origin = (next as unknown as { origin?: { plugin?: string } }).origin?.plugin ?? ''
+-    if (origin.includes(MOD)) await guardLog($, `tool.check AskUserQuestion: decision=${r?.decision} reason=${JSON.stringify(r?.reason ?? '')} rule=${r?.rule ?? ''}`)
+-    return r
+-  })
++  // Строки «вливай <код> <номер>» из сообщения человека. Сообщение не меняет; сбой здесь не мешает сообщению дойти.
++  on('prompt.submit', async ($, e, next) => {
++    await acceptLines($, e.text, e.origin?.kind ?? 'нет')
++    return next(e)
++  }).catch(($, e, next) => next(e))
+ }
+diff --git a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/commit-guard/tests/commit-guard.test.ts b/D:/claude-mods/mods/commit-guard/tests/commit-guard.test.ts
+index 928de18..81626aa 100644
+--- a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/commit-guard/tests/commit-guard.test.ts
++++ b/D:/claude-mods/mods/commit-guard/tests/commit-guard.test.ts
+@@ -1,67 +1,119 @@
+-// Тесты commit-guard: подтверждение мерджа (gh pr merge). Ничего не выполняется: «инструмент» PowerShell — хук теста,
+-// кнопка в диалоге подставляется тестом. Коммит и пуш здесь не проверяются: им нужен настоящий git и gh.
++// Тесты commit-guard: подтверждение мерджа (gh pr merge) строкой «вливай <код> <номер>» в чате. Ничего не
++// выполняется: «инструмент» PowerShell — хук теста, $.store и $.process.run подменены. Коммит и пуш здесь не
++// проверяются: им нужен настоящий git и gh.
+ import { describe, expect, mock, test } from 'claude-code/testing'
+ import type { On } from 'claude-code'
+-import { scan } from '../hooks/register'
++import { prNumber, scan } from '../hooks/register'
+ 
+-// minAskMs: порог «ответил человек». '0' — заглушка отвечает мгновенно и считается человеком.
+-function world(on: On, answer: string | null, ran: { n: number }, labels: string[][], minAskMs = '0') {
+-  mock.env(on, { GUARD_MIN_ASK_MS: minAskMs })
++function world(on: On, ran: { n: number }, asked: { n: number }) {
++  mock.store(on)
+   on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '' } }))
+   on('tool.call', { tool: 'AskUserQuestion' }, (_$, e) => {
+-    labels.push(e.questions[0].options.map((o: { label: string }) => o.label))
+-    if (answer === null) return { deny: 'нет панели' }
+-    return { result: { questions: e.questions, answers: { [e.questions[0].question]: answer } } }
++    asked.n++
++    return { result: { questions: e.questions, answers: { [e.questions[0].question]: 'Влить' } } }
+   })
+   on('tool.call', { tool: 'PowerShell' }, () => {
+     ran.n++
+     return { result: { stdout: 'ok', stderr: '', interrupted: false } }
+   })
++  on('prompt.submit', (_$, e) => ({ text: e.text }))
+ }
+ 
++type Origin = { kind: 'composer' } | { kind: 'task-notification' } | { kind: 'plugin'; name: string; asUser?: true }
++type Eng = { prompt: { submit: (i: { text: string; wait: boolean; origin: Origin }) => Promise<unknown> } }
++const say = ($: Eng, text: string, origin: Origin = { kind: 'composer' }) => $.prompt.submit({ text, wait: false, origin })
++const codeOf = (r: unknown) => /Код (\d{4})/.exec(JSON.stringify(r))?.[1] ?? ''
++
+ const MERGE = 'gh pr merge 108 -R Iturup1606/agent-rules --squash'
+ 
+ describe('разбор команд', () => {
+   test('gh pr merge находится', () => {
+     expect(scan(MERGE).map(f => f.kind)).toEqual(['merge'])
+   })
++  test('номер PR: число, #число, ссылка, после ключей; ветка и пусто — нет номера', () => {
++    expect(prNumber(MERGE)).toBe('108')
++    expect(prNumber('gh pr merge -R o/r --squash #12')).toBe('12')
++    expect(prNumber('gh pr merge https://github.com/o/r/pull/7 --merge')).toBe('7')
++    expect(prNumber('gh pr merge --subject "fix 99" 15')).toBe('15')
++    expect(prNumber('gh pr merge feature-x')).toBe(null)
++    expect(prNumber('gh pr merge --squash')).toBe(null)
++  })
+ })
+ 
+-describe('подтверждение мерджа', () => {
+-  test('«Отмена» первой кнопкой и отказ', async ($, on) => {
+-    const ran = { n: 0 }, labels: string[][] = []
+-    world(on, 'Отмена', ran, labels)
++describe('подтверждение мерджа в чате', () => {
++  test('без строки: отказ с кодом и строкой «вливай», кнопок нет', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
+     const r = await $.tool.call({ tool: 'PowerShell', command: MERGE })
+-    expect(labels[0]?.[0]).toBe('Отмена')
++    const code = codeOf(r)
++    expect(code).toMatch(/^\d{4}$/)
++    expect(JSON.stringify(r)).toContain(`вливай ${code} 108`)
+     expect(ran.n).toBe(0)
+-    expect(JSON.stringify(r)).toContain('мердж без «Влить» не пропускаю')
++    expect(asked.n).toBe(0)
+   })
+-  test('«Влить»: команда выполняется', async ($, on) => {
+-    const ran = { n: 0 }, labels: string[][] = []
+-    world(on, 'Влить', ran, labels)
++  test('строка с кодом от человека: мердж выполняется', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
++    const code = codeOf(await $.tool.call({ tool: 'PowerShell', command: MERGE }))
++    await say($, `вливай ${code} 108`)
+     await $.tool.call({ tool: 'PowerShell', command: MERGE })
+     expect(ran.n).toBe(1)
+   })
+-  for (const a of ['да', 'Да, мерджить', '']) {
+-    test(`ответ ${JSON.stringify(a)} (текст из «Other», старая кнопка или пустой): отказ`, async ($, on) => {
+-      const ran = { n: 0 }, labels: string[][] = []
+-      world(on, a, ran, labels)
++  test('без номера PR в команде: отказ без кода', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
++    const r = await $.tool.call({ tool: 'PowerShell', command: 'gh pr merge --squash' })
++    expect(codeOf(r)).toBe('')
++    expect(JSON.stringify(r)).toContain('нет номера PR')
++    expect(ran.n).toBe(0)
++  })
++  test('строка без кода: отказ', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
++    await $.tool.call({ tool: 'PowerShell', command: MERGE })
++    await say($, 'вливай 108')
++    await $.tool.call({ tool: 'PowerShell', command: MERGE })
++    expect(ran.n).toBe(0)
++  })
++  test('старый код (из прошлого отказа): отказ', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
++    const old = codeOf(await $.tool.call({ tool: 'PowerShell', command: MERGE }))
++    let fresh = old
++    while (fresh === old) fresh = codeOf(await $.tool.call({ tool: 'PowerShell', command: MERGE }))
++    await say($, `вливай ${old} 108`)
++    await $.tool.call({ tool: 'PowerShell', command: MERGE })
++    expect(ran.n).toBe(0)
++  })
++  test('верный код, но другой номер PR: отказ', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
++    const code = codeOf(await $.tool.call({ tool: 'PowerShell', command: MERGE }))
++    await say($, `вливай ${code} 109`)
++    await $.tool.call({ tool: 'PowerShell', command: MERGE })
++    expect(ran.n).toBe(0)
++  })
++  for (const origin of [{ kind: 'plugin', name: 'other-mod' }, { kind: 'plugin', name: 'other-mod', asUser: true }, { kind: 'task-notification' }] as Origin[]) {
++    test(`строка с верным кодом, но от ${JSON.stringify(origin)}: отказ`, async ($, on) => {
++      const ran = { n: 0 }, asked = { n: 0 }
++      world(on, ran, asked)
++      const code = codeOf(await $.tool.call({ tool: 'PowerShell', command: MERGE }))
++      await say($, `вливай ${code} 108`, origin)
+       await $.tool.call({ tool: 'PowerShell', command: MERGE })
+       expect(ran.n).toBe(0)
+     })
+   }
+-  test('мгновенный ответ «Влить» без человека: блок', async ($, on) => {
+-    const ran = { n: 0 }, labels: string[][] = []
+-    world(on, 'Влить', ran, labels, '3000')
+-    const r = await $.tool.call({ tool: 'PowerShell', command: MERGE })
+-    expect(ran.n).toBe(0)
+-    expect(JSON.stringify(r)).toContain('так быстро человек не отвечает')
+-  })
+-  test('спросить некого: блок', async ($, on) => {
+-    const ran = { n: 0 }, labels: string[][] = []
+-    world(on, null, ran, labels)
+-    const r = await $.tool.call({ tool: 'PowerShell', command: MERGE })
+-    expect(ran.n).toBe(0)
+-    expect(JSON.stringify(r)).toContain('спросить здесь некого')
++  test('подтверждение работает один раз: второй мердж и повтор строки — отказ', async ($, on) => {
++    const ran = { n: 0 }, asked = { n: 0 }
++    world(on, ran, asked)
++    const code = codeOf(await $.tool.call({ tool: 'PowerShell', command: MERGE }))
++    await say($, `вливай ${code} 108`)
++    await $.tool.call({ tool: 'PowerShell', command: MERGE })
++    expect(ran.n).toBe(1)
++    await $.tool.call({ tool: 'PowerShell', command: MERGE })
++    expect(ran.n).toBe(1)
++    await say($, `вливай ${code} 108`)
++    await $.tool.call({ tool: 'PowerShell', command: MERGE })
++    expect(ran.n).toBe(1)
+   })
+ })
+
+ .../mods}/merged-cleanup/.claude-plugin/plugin.json                         |   2 +-
+ .../auto/2026-10-19/mods-chat => claude-mods/mods}/merged-cleanup/README.md |  12 ++--
+ .../mods-chat => claude-mods/mods}/merged-cleanup/hooks/register.ts         | 100 ++++++++++++++++++--------
+ .../mods}/merged-cleanup/tests/merged-cleanup.test.ts                       | 138 +++++++++++++++++++++++++-----------
+ 4 files changed, 175 insertions(+), 77 deletions(-)
+diff --git a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/merged-cleanup/.claude-plugin/plugin.json b/D:/claude-mods/mods/merged-cleanup/.claude-plugin/plugin.json
+index 431cfd0..f2cc9ef 100644
+--- a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/merged-cleanup/.claude-plugin/plugin.json
++++ b/D:/claude-mods/mods/merged-cleanup/.claude-plugin/plugin.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "merged-cleanup",
+-  "version": "0.2.1",
++  "version": "0.3.0",
+   "description": "/merged <PR number>: checks the PR is MERGED and its branch is merged into main, shows what goes (worktree, local branch, optionally the remote one) with file count and size, deletes after a yes. For agent-rules only, appends a line to D:\\MyProject\\skill-audit\\changes.md; other repos get no journal. Never deletes the current branch, main, or branches with uncommitted or unmerged changes.",
+   "author": { "name": "Igor (AuroKai)" },
+   "license": "MIT",
+diff --git a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/merged-cleanup/README.md b/D:/claude-mods/mods/merged-cleanup/README.md
+index cb87b42..72a7a47 100644
+--- a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/merged-cleanup/README.md
++++ b/D:/claude-mods/mods/merged-cleanup/README.md
+@@ -4,17 +4,19 @@
+ 
+ 1. `gh pr view <номер>`: PR в статусе MERGED. Иначе ничего не трогает и пишет статус.
+ 2. Находит ветку PR, её worktree, делает `git fetch origin --prune` и проверяет, что ветка влита в `origin/<base>`: вершина входит в базовую ветку, или все файлы, которые ветка меняла, в базовой ветке такие же (так выглядит squash-мердж на GitHub).
+-3. Показывает итог: worktree с числом файлов и весом, локальная ветка с вершиной, ветка на сервере. Кнопки «Да», «Да, и ветку на сервере», «Нет».
+-4. После «да» удаляет и в ответе пишет команду, чтобы вернуть ветку и worktree.
++3. Показывает итог: worktree с числом файлов и весом, локальная ветка с вершиной, ветка на сервере. Ничего не удаляет, даёт код из 4 цифр (новый на каждый запуск) и строку для чата: `удаляй ветку <код> <имя>`, или `удаляй ветку <код> <имя> и на сервере`, чтобы удалить ещё и ветку на origin.
++4. Строка с кодом последнего запуска из сообщения человека (`origin.kind` composer, bridge или sdk; не мод и не фоновая задача) подтверждает уборку: мод сам запускает `/merged <номер>` ещё раз, тот проверяет всё заново, удаляет и пишет команду, чтобы вернуть ветку и worktree. Подтверждение одноразовое и живёт 10 минут.
++
++Почему без кнопок (с 0.3.0): кнопкам `$.ui.ask` в VS Code не доверяем, 19.10.2026 вопрос стража трижды вернул «Удалить» вместо «Отмены». Журнал: `D:\claude-mods\_logs\merged-cleanup.log`.
+ 
+ Журнал (с 0.2.0): только для agent-rules строка дописывается в `D:\MyProject\skill-audit\changes.md` в формате этого файла (`| время | merged | что | причина | как вернуть |`, UTF-8 без BOM, CRLF). Файла нет — не создаёт, строку показывает в ответе. Agent-rules узнаётся по двум признакам сразу: `origin` указывает на `github.com/Iturup1606/agent-rules` (https или ssh) и в коммите есть `scripts/mirror-skills.ps1`. Имя папки не используется: worktree agent-rules лежат в других папках. В любом другом репозитории журнал не пишется и мод про него не спрашивает; новых `changes.md` не создаёт.
+ 
+-Никогда не удаляет, даже после «да»: текущую ветку, `main`, `master` и базовую ветку PR, ветку из основной папки репозитория, ветку с незакоммиченными изменениями в worktree, ветку с изменениями, которых нет в базовой ветке. Причину пишет.
++Никогда не удаляет, даже после подтверждения: текущую ветку, `main`, `master` и базовую ветку PR, ветку из основной папки репозитория, ветку с незакоммиченными изменениями в worktree, ветку с изменениями, которых нет в базовой ветке. Причину пишет.
+ 
+ Удаления идут из самого мода через `$.process.run`, а не через инструменты PowerShell и Bash. Поэтому `delete-guard` (он ловит только эти инструменты) второй раз не спрашивает: подтверждение у этой команды своё.
+ 
+-Без номера просит номер. В `claude -p` спросить некого: показывает итог и ничего не удаляет.
++Без номера просит номер.
+ 
+ Для тестов `gh` подменяется переменной `MERGED_CLEANUP_GH_STUB` (путь к заглушке `.ps1`, пример `D:\claude-mods\_test\gh-stub.ps1`); без неё вызывается настоящий `gh`.
+ 
+-Проверка: `claude plugin validate`, `claude plugin test D:\claude-mods\mods\merged-cleanup` (8 тестов на симуляции git: определение agent-rules в пяти случаях, «Да, и ветку на сервере» с журналом, «Да» в другом репозитории без журнала, «Нет»), живые прогоны `D:\claude-mods\_test\run-merged.ps1 <имя> <номер> <кнопка>` на стенде `D:\claude-mods\_test\merged-repo` (remote-заглушка `merged-remote.git`, worktree в `merged-wt`).
++Проверка: `claude plugin validate`, `claude plugin test D:\claude-mods\mods\merged-cleanup` (15 тестов на симуляции git: определение agent-rules в пяти случаях, «… и на сервере» с журналом, другой репозиторий без журнала, код и строки, без кода, старый код, другая ветка, строка от мода и фоновой задачи, один раз), живые прогоны `D:\claude-mods\_test\run-merged.ps1 <имя> <номер> <кнопка>` на стенде `D:\claude-mods\_test\merged-repo` (remote-заглушка `merged-remote.git`, worktree в `merged-wt`).
+diff --git a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/merged-cleanup/hooks/register.ts b/D:/claude-mods/mods/merged-cleanup/hooks/register.ts
+index 0190a86..e0e84a1 100644
+--- a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/merged-cleanup/hooks/register.ts
++++ b/D:/claude-mods/mods/merged-cleanup/hooks/register.ts
+@@ -1,7 +1,7 @@
+ // merged-cleanup: уборка после мерджа, слэш-команда /merged <номер PR> (Windows, без bash и sh).
+ // 1) gh pr view: PR в статусе MERGED, иначе ничего не трогает. 2) Ветка PR, её worktree, влита ли в main
+ // (предок origin/<base> или все её изменения уже есть в origin/<base>, как после squash). 3) Итог: что удалится,
+-// сколько файлов и вес; кнопки «Отмена», «Удалить», «Удалить и ветку на сервере». 4) После «Удалить» удаляет. Журнал пишется только
++// сколько файлов и вес, код и строка подтверждения для чата. 4) После строки с кодом удаляет. Журнал пишется только
+ // для agent-rules: строка в D:\MyProject\skill-audit\changes.md в формате этого файла. Agent-rules — это origin
+ // github.com/Iturup1606/agent-rules и scripts/mirror-skills.ps1 в коммите (так узнаются и его worktree в других
+ // папках). В других репозиториях журнал не пишется и ничего не спрашивается; новых changes.md мод не создаёт.
+@@ -97,10 +97,30 @@ async function appendJournal($: EngineInterface, row: string): Promise<string> {
+   return r.exitCode === 0 ? `строка записана в ${JOURNAL}` : `строку в журнал записать не удалось: ${short(r.stderr)}. Строка: ${row}`
+ }
+ 
+-// Защита вопроса (2026-10-19): в VS Code 2.1.301 вопрос delete-guard закрылся ответом «Удалить» без окна у владельца.
+-// Поэтому: «Отмена» первой кнопкой, «Удалить» сравнивается точно, ответ быстрее GUARD_MIN_ASK_MS (по умолчанию
+-// 3000 мс) не принимается, каждый вопрос и решение о разрешении для него пишутся в D:\claude-mods\_logs\merged-cleanup.log.
++// Подтверждение в чате (2026-10-19): в VS Code вопрос $.ui.ask delete-guard трижды вернул «Удалить», хотя владелец
++// собирался нажать «Отмена». Кнопкам больше не верим. /merged показывает, что удалится, одноразовый код из 4 цифр
++// (новый на каждый запуск) и строку «удаляй ветку <код> <имя>» («… и на сервере» — ещё и ветку на origin).
++// Засчитывается только строка из сообщения человека (origin.kind из HUMAN_ORIGINS) с кодом последнего запуска;
++// тогда мод сам ставит /merged <номер> в очередь, и тот удаляет, проверив всё заново. Подтверждение одноразовое
++// и живёт CONFIRM_TTL_MS. Всё пишется в D:\claude-mods\_logs\merged-cleanup.log.
+ const MOD = 'merged-cleanup'
++const CONFIRM_TTL_MS = 10 * 60 * 1000
++const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
++const CONFIRM_LINE = /^\s*удаляй\s+ветку\s+(\d{4})\s+(\S+?)(\s+и\s+на\s+сервере)?\s*$/gimu
++
++type Pending = { code: string; pr: string; branch: string; remote: boolean; at: number }
++type Confirmed = { pr: string; branch: string; remote: boolean; at: number }
++
++const norm = (s: string) => s.trim().replace(/^['"«]+|['"»]+$/g, '').toLowerCase()
++
++function newCode(): string {
++  return String(Math.floor(Math.random() * 10000)).padStart(4, '0')
++}
++
++async function readStore<T extends { at: number }>($: EngineInterface, key: string): Promise<T | null> {
++  const v = await $.store.get(key) as T | null | undefined
++  return v && typeof v === 'object' && Date.now() - v.at < CONFIRM_TTL_MS ? { ...v } : null
++}
+ 
+ async function guardLog($: EngineInterface, line: string) {
+   let surf = '?'
+@@ -111,11 +131,6 @@ async function guardLog($: EngineInterface, line: string) {
+   try { await $.process.run(['powershell.exe', '-NoProfile', '-Command', ps], { stdin: text, timeoutMs: 15000 }) } catch { /* журнал не обязателен */ }
+ }
+ 
+-async function minAskMs($: EngineInterface): Promise<number> {
+-  const v = ((await $.env.get('GUARD_MIN_ASK_MS')) ?? '').trim()
+-  return v !== '' && Number.isFinite(Number(v)) ? Number(v) : 3000
+-}
+-
+ // Вся уборка; возвращает текст для переписки.
+ async function cleanup($: EngineInterface, args: string): Promise<string> {
+   const num = args.trim().replace(/^#/, '')
+@@ -176,20 +191,20 @@ async function cleanup($: EngineInterface, args: string): Promise<string> {
+   if (remoteHas) what.push(`- ветка ${branch} на сервере origin (по желанию)`)
+   if (!what.length) return [...lines, 'Удалять нечего: ни worktree, ни ветки уже нет.'].join('\n')
+ 
+-  const yes = 'Удалить', yesRemote = 'Удалить и ветку на сервере', no = 'Отмена'
+-  const minMs = await minAskMs($)
+-  const started = Date.now()
+-  let answer = ''
+-  try {
+-    answer = await $.ui.ask(`${lines.join('\n')}\nБудет удалено:\n${what.join('\n')}\nУдалить?`, { options: remoteHas ? [no, yes, yesRemote] : [no, yes], header: 'Уборка' })
+-  } catch (err) {
+-    await guardLog($, `/merged ${num}: вопрос отклонён (${String(err).slice(0, 120)}) за ${Date.now() - started} мс`)
+-    return [...lines, 'Будет удалено:', ...what, 'Спросить некого, ничего не удалял.'].join('\n')
++  const ok = await readStore<Confirmed>($, 'confirmed')
++  if (!ok || ok.pr !== num || ok.branch !== norm(branch)) {
++    const code = newCode()
++    await $.store.set('pending', { code, pr: num, branch: norm(branch), remote: remoteHas, at: Date.now() } satisfies Pending)
++    await guardLog($, `/merged ${num}: код ${code}, ждёт подтверждения в чате`)
++    return [...lines, 'Будет удалено:', ...what,
++      `Ничего не удалял: удаление только после подтверждения в чате, кнопкам не верю. Код ${code}.`,
++      'Чтобы удалить, владелец сам пишет в чат одну строку (код действует только для этого запуска):',
++      `удаляй ветку ${code} ${branch}`,
++      ...(remoteHas ? [`удаляй ветку ${code} ${branch} и на сервере`, '(вторая строка удаляет ещё и ветку на сервере origin)'] : [])].join('\n')
+   }
+-  const ms = Date.now() - started
+-  await guardLog($, `/merged ${num}: ответ ${JSON.stringify(answer)} за ${ms} мс (порог ${minMs})`)
+-  if (ms < minMs) return [...lines, `Ответ «${answer}» пришёл за ${ms} мс, так быстро человек не отвечает: окно не дошло до владельца. Ничего не удалял.`].join('\n')
+-  if (answer !== yes && answer !== yesRemote) return [...lines, 'Ответ «нет»: ничего не удалял.'].join('\n')
++  await $.store.set('confirmed', null)                              // одноразово: следующий /merged снова спросит
++  const withRemote = ok.remote && remoteHas
++  await guardLog($, `/merged ${num}: подтверждено в чате${withRemote ? ' (и на сервере)' : ''}, удаляю`)
+ 
+   const done: string[] = [], failed: string[] = []
+   if (wtPath) {
+@@ -200,7 +215,7 @@ async function cleanup($: EngineInterface, args: string): Promise<string> {
+     const r = await git($, root, ['branch', '-D', branch])        // влитость проверена выше; -d не узнаёт squash
+     ;(r.exitCode === 0 ? done : failed).push(r.exitCode === 0 ? `ветка ${branch} локально` : `ветка ${branch}: ${short(r.stderr)}`)
+   }
+-  if (answer === yesRemote && remoteHas && !failed.length) {
++  if (withRemote && !failed.length) {
+     const r = await git($, root, ['push', 'origin', '--delete', branch])
+     ;(r.exitCode === 0 ? done : failed).push(r.exitCode === 0 ? `ветка ${branch} на сервере` : `ветка ${branch} на сервере: ${short(r.stderr)}`)
+   }
+@@ -224,11 +239,36 @@ export const register: Register = on => {
+     return next(e)
+   })
+   on('command.run', { command: 'merged' }, async ($, e) => ({ text: await cleanup($, e.args) }))
+-  // Только журнал: какое решение о разрешении правила и режим сессии приняли для вопроса этого мода. Ничего не меняет.
+-  on('tool.check', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+-    const r = await next(e)
+-    const origin = (next as unknown as { origin?: { plugin?: string } }).origin?.plugin ?? ''
+-    if (origin.includes(MOD)) await guardLog($, `tool.check AskUserQuestion: decision=${r?.decision} reason=${JSON.stringify(r?.reason ?? '')} rule=${r?.rule ?? ''}`)
+-    return r
+-  })
++  // Строка «удаляй ветку <код> <имя>» из сообщения человека: подтверждает и ставит /merged <номер> в очередь
++  // (после возврата хука: внутри хука, которого ждёт ход, $.command.run отклоняется). Сообщение не меняет.
++  on('prompt.submit', async ($, e, next) => {
++    const pr = await acceptLines($, e.text, e.origin?.kind ?? 'нет')
++    if (!pr) return next(e)
++    try {
++      $.clock.after(0, () => { void $.command.run({ command: 'merged', args: pr }).catch(err => guardLog($, `/merged ${pr}: не запустился (${String(err).slice(0, 160)})`)) })
++    } catch (err) {
++      await guardLog($, `/merged ${pr}: таймер не поставлен (${String(err).slice(0, 160)})`)
++    }
++    return next({ ...e, context: [...(e.context ?? []), `merged-cleanup: подтверждение принято, /merged ${pr} запущен заново и удалит то, что показал.`] })
++  }).catch(($, e, next) => next(e))
++}
++
++// Строки подтверждения из сообщения; номер PR, если подтверждение принято, иначе null.
++async function acceptLines($: EngineInterface, text: string, kind: string): Promise<string | null> {
++  const lines = [...text.matchAll(CONFIRM_LINE)]
++  if (!lines.length) return null
++  const human = HUMAN_ORIGINS.has(kind)
++  const p = await readStore<Pending>($, 'pending')
++  const notes: string[] = []
++  for (const m of lines) {
++    const why = !human ? 'не человек' : !p ? 'нет ожидающего запуска' : m[1] !== p.code ? `код ${m[1]} не тот` : norm(m[2]) !== p.branch ? `в запуске ветка ${p.branch}` : ''
++    if (why || !p) { notes.push(`не принято ${m[1]} ${m[2]} (${why})`); continue }
++    const remote = Boolean(m[3]) && p.remote
++    await $.store.set('confirmed', { pr: p.pr, branch: p.branch, remote, at: Date.now() } satisfies Confirmed)
++    await $.store.set('pending', null)
++    await guardLog($, `чат (origin ${kind}): принято, PR #${p.pr}, ветка ${p.branch}${remote ? ' и на сервере' : ''}`)
++    return p.pr
++  }
++  await guardLog($, `чат (origin ${kind}): ${notes.join('; ')}`.slice(0, 600))
++  return null
+ }
+diff --git a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/merged-cleanup/tests/merged-cleanup.test.ts b/D:/claude-mods/mods/merged-cleanup/tests/merged-cleanup.test.ts
+index e917df4..aa1ebfe 100644
+--- a/D:/MyProject/claude-backups/auto/2026-10-19/mods-chat/merged-cleanup/tests/merged-cleanup.test.ts
++++ b/D:/claude-mods/mods/merged-cleanup/tests/merged-cleanup.test.ts
+@@ -1,5 +1,5 @@
+ // Тесты merged-cleanup на СИМУЛЯЦИИ: git, gh и PowerShell подменены записанными ответами ($.process.run),
+-// кнопка в диалоге подставляется тестом. Команды только записываются, ничего не выполняется: настоящий
++// подтверждение — строка с кодом в сообщении теста. Команды только записываются, ничего не выполняется: настоящий
+ // журнал D:\MyProject\skill-audit\changes.md и репозитории не трогаются.
+ import { describe, expect, mock, test } from 'claude-code/testing'
+ import type { On } from 'claude-code'
+@@ -33,25 +33,45 @@ function answerFor(argv: readonly string[], w: World): { exitCode: number; stdou
+   return ok()
+ }
+ 
+-// minAskMs: порог «ответил человек». '0' — заглушка отвечает мгновенно и считается человеком.
+-function world(on: On, answer: string, calls: string[], asks: string[], w: World, minAskMs = '0', labels: string[][] = []) {
+-  mock.env(on, { GUARD_MIN_ASK_MS: minAskMs })
++// Кнопок нет: /merged отвечает кодом, подтверждение — строка «удаляй ветку <код> <имя>» в сообщении.
++// Часы подменены и не идут: /merged, который мод ставит в очередь по таймеру, тест запускает сам.
++function world(on: On, calls: string[], asks: string[], w: World) {
++  mock.env(on, {})
++  mock.store(on)
++  mock.clock(on)
+   on('process.run', (_$, e) => { calls.push(e.argv.join(' ')); return { value: answerFor(e.argv, w) } })
+   on('tool.call', { tool: 'AskUserQuestion' }, (_$, e) => {
+     asks.push(e.questions[0].question)
+-    labels.push(e.questions[0].options.map((o: { label: string }) => o.label))
+-    return { result: { questions: e.questions, answers: { [e.questions[0].question]: answer } } }
++    return { result: { questions: e.questions, answers: { [e.questions[0].question]: 'Удалить' } } }
+   })
++  on('prompt.submit', (_$, e) => ({ text: e.text }))
+ }
+ 
++type Origin = { kind: 'composer' } | { kind: 'task-notification' } | { kind: 'plugin'; name: string; asUser?: true }
++type Eng = {
++  command: { run: (i: { command: string; args?: string }) => Promise<{ text?: string } | undefined> }
++  prompt: { submit: (i: { text: string; wait: boolean; origin: Origin }) => Promise<unknown> }
++}
++const merged = async ($: Eng) => (await $.command.run({ command: 'merged', args: '12' }))?.text ?? ''
++const say = ($: Eng, text: string, origin: Origin = { kind: 'composer' }) => $.prompt.submit({ text, wait: false, origin })
++const codeOf = (text: string) => /Код (\d{4})/.exec(text)?.[1] ?? ''
++const deletes = (calls: string[]) => calls.filter(c => /worktree remove|branch -D|push origin --delete/.test(c))
++
+ const journalWrites = (calls: string[]) => calls.filter(c => c.includes('AppendAllText'))
+ 
++// /merged, строка с кодом от человека, снова /merged: текст второго запуска.
++async function confirmed($: Eng, line = (code: string) => `удаляй ветку ${code} feature-merged`): Promise<string> {
++  const code = codeOf(await merged($))
++  await say($, line(code))
++  return merged($)
++}
++
+ // Определение agent-rules проверяется через саму команду: вызов $ из теста идёт ниже хуков теста,
+ // поэтому подменённые ответы git доходят только до кода плагина. Признак: пишется ли строка в журнал.
+-async function journalCount($: { command: { run: (i: { command: string; args?: string }) => Promise<unknown> } }, on: On, w: World): Promise<number> {
++async function journalCount($: Eng, on: On, w: World): Promise<number> {
+   const calls: string[] = []
+-  world(on, 'Удалить', calls, [], w)
+-  await $.command.run({ command: 'merged', args: '12' })
++  world(on, calls, [], w)
++  await confirmed($)
+   return journalWrites(calls).length
+ }
+ 
+@@ -74,10 +94,10 @@ describe('как узнаётся agent-rules', () => {
+ })
+ 
+ describe('уборка и журнал (симуляция git)', () => {
+-  test('agent-rules, «Удалить и ветку на сервере»: удаление и строка в skill-audit\\changes.md', async ($, on) => {
++  test('agent-rules, «… и на сервере»: удаление и строка в skill-audit\\changes.md', async ($, on) => {
+     const calls: string[] = [], asks: string[] = []
+-    world(on, 'Удалить и ветку на сервере', calls, asks, { remote: AGENT_RULES, mirror: true })
+-    const r = await $.command.run({ command: 'merged', args: '12' })
++    world(on, calls, asks, { remote: AGENT_RULES, mirror: true })
++    const text = await confirmed($, code => `удаляй ветку ${code} feature-merged и на сервере`)
+     expect(calls.some(c => c.includes('worktree remove D:\\t\\wt'))).toBe(true)
+     expect(calls.some(c => c.includes('branch -D feature-merged'))).toBe(true)
+     expect(calls.some(c => c.includes('push origin --delete feature-merged'))).toBe(true)
+@@ -87,43 +107,79 @@ describe('уборка и журнал (симуляция git)', () => {
+     expect(w[0]).toContain('| 2026-10-13 12:00 | merged | PR #12 смерджен (2026-10-13 08:00 UTC, коммит 52e7396)')
+     expect(w[0]).toContain('git -C D:\\\\t\\\\repo branch feature-merged e745690 (пока коммит не вычищен сборщиком мусора)')
+     expect(w[0]).toContain('содержимое возвращать не нужно: оно в main |')
+-    expect(asks.length).toBe(1)
+-    expect(r.text).toContain('строка записана в D:\\MyProject\\skill-audit\\changes.md')
++    expect(asks.length).toBe(0)
++    expect(text).toContain('строка записана в D:\\MyProject\\skill-audit\\changes.md')
+   })
+-  test('другой репозиторий, «Удалить»: удаление есть, журнала нет, лишних вопросов нет', async ($, on) => {
++  test('другой репозиторий, строка без «на сервере»: локальная уборка, ветка на сервере цела, журнала нет', async ($, on) => {
+     const calls: string[] = [], asks: string[] = []
+-    world(on, 'Удалить', calls, asks, { remote: 'D:\\claude-mods\\_test\\merged-remote.git', mirror: false })
+-    const r = await $.command.run({ command: 'merged', args: '12' })
++    world(on, calls, asks, { remote: 'D:\\claude-mods\\_test\\merged-remote.git', mirror: false })
++    const text = await confirmed($)
+     expect(calls.some(c => c.includes('branch -D feature-merged'))).toBe(true)
++    expect(calls.some(c => c.includes('push origin --delete'))).toBe(false)
+     expect(journalWrites(calls).length).toBe(0)
+-    expect(asks.length).toBe(1)
+-    expect(r.text).not.toContain('changes.md')
++    expect(text).not.toContain('changes.md')
+   })
+-  test('«Нет»: ничего не удаляется, журнал не пишется', async ($, on) => {
++})
++
++describe('подтверждение в чате', () => {
++  test('первый /merged: список, код и строки подтверждения, ничего не удалено, кнопок нет', async ($, on) => {
+     const calls: string[] = [], asks: string[] = []
+-    world(on, 'Нет', calls, asks, { remote: AGENT_RULES, mirror: true })
+-    const r = await $.command.run({ command: 'merged', args: '12' })
+-    expect(calls.some(c => /worktree remove|branch -D|push origin --delete|AppendAllText/.test(c))).toBe(false)
+-    expect(r.text).toContain('ничего не удалял')
++    world(on, calls, asks, { remote: AGENT_RULES, mirror: true })
++    const text = await merged($)
++    const code = codeOf(text)
++    expect(code).toMatch(/^\d{4}$/)
++    expect(text).toContain(`удаляй ветку ${code} feature-merged`)
++    expect(text).toContain(`удаляй ветку ${code} feature-merged и на сервере`)
++    expect(text).toContain('worktree D:\\t\\wt: 2 файла')
++    expect(deletes(calls)).toEqual([])
++    expect(asks.length).toBe(0)
+   })
+-test('«Отмена» первой кнопкой', async ($, on) => {
+-    const calls: string[] = [], asks: string[] = [], labels: string[][] = []
+-    world(on, 'Отмена', calls, asks, { remote: AGENT_RULES, mirror: true }, '0', labels)
+-    await $.command.run({ command: 'merged', args: '12' })
+-    expect(labels[0]?.[0]).toBe('Отмена')
++  test('строка без кода: ничего не удаляется', async ($, on) => {
++    const calls: string[] = []
++    world(on, calls, [], { remote: AGENT_RULES, mirror: true })
++    await merged($)
++    await say($, 'удаляй ветку feature-merged')
++    await merged($)
++    expect(deletes(calls)).toEqual([])
+   })
+-  test('текст «Да» из «Other»: отказ', async ($, on) => {
+-    const calls: string[] = [], asks: string[] = []
+-    world(on, 'Да', calls, asks, { remote: AGENT_RULES, mirror: true })
+-    const r = await $.command.run({ command: 'merged', args: '12' })
+-    expect(calls.some(c => /worktree remove|branch -D|push origin --delete/.test(c))).toBe(false)
+-    expect(r.text).toContain('ничего не удалял')
++  test('старый код (из прошлого запуска): ничего не удаляется', async ($, on) => {
++    const calls: string[] = []
++    world(on, calls, [], { remote: AGENT_RULES, mirror: true })
++    const old = codeOf(await merged($))
++    let fresh = old
++    while (fresh === old) fresh = codeOf(await merged($))
++    await say($, `удаляй ветку ${old} feature-merged`)
++    await merged($)
++    expect(deletes(calls)).toEqual([])
+   })
+-  test('мгновенный ответ «Удалить» без человека: ничего не удаляется', async ($, on) => {
+-    const calls: string[] = [], asks: string[] = []
+-    world(on, 'Удалить', calls, asks, { remote: AGENT_RULES, mirror: true }, '3000')
+-    const r = await $.command.run({ command: 'merged', args: '12' })
+-    expect(calls.some(c => /worktree remove|branch -D|push origin --delete|AppendAllText/.test(c))).toBe(false)
+-    expect(r.text).toContain('так быстро человек не отвечает')
++  test('верный код, но другая ветка: ничего не удаляется', async ($, on) => {
++    const calls: string[] = []
++    world(on, calls, [], { remote: AGENT_RULES, mirror: true })
++    const code = codeOf(await merged($))
++    await say($, `удаляй ветку ${code} main`)
++    await merged($)
++    expect(deletes(calls)).toEqual([])
++  })
++  for (const origin of [{ kind: 'plugin', name: 'other-mod' }, { kind: 'plugin', name: 'other-mod', asUser: true }, { kind: 'task-notification' }] as Origin[]) {
++    test(`строка с верным кодом, но от ${JSON.stringify(origin)}: ничего не удаляется`, async ($, on) => {
++      const calls: string[] = []
++      world(on, calls, [], { remote: AGENT_RULES, mirror: true })
++      const code = codeOf(await merged($))
++      await say($, `удаляй ветку ${code} feature-merged`, origin)
++      await merged($)
++      expect(deletes(calls)).toEqual([])
++    })
++  }
++  test('подтверждение работает один раз: третий /merged и повтор строки снова дают код', async ($, on) => {
++    const calls: string[] = []
++    world(on, calls, [], { remote: 'D:\\claude-mods\\_test\\merged-remote.git', mirror: false })
++    const code = codeOf(await merged($))
++    await say($, `удаляй ветку ${code} feature-merged`)
++    await merged($)
++    expect(deletes(calls).length).toBe(2)
++    expect(codeOf(await merged($))).toMatch(/^\d{4}$/)
++    await say($, `удаляй ветку ${code} feature-merged`)
++    expect(codeOf(await merged($))).toMatch(/^\d{4}$/)
++    expect(deletes(calls).length).toBe(2)
+   })
+ })
+
