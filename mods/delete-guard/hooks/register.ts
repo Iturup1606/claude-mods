@@ -287,18 +287,30 @@ async function describe($: EngineInterface, ops: Op[]): Promise<{ lines: string[
 
 // Подтверждение в чате (2026-10-19): в VS Code вопрос $.ui.ask трижды вернул «Удалить», хотя владелец собирался
 // нажать «Отмена» (delete-guard.log: 10:21, 10:40, 10:47, последний за 4151 мс). Кнопкам больше не верим.
-// Отказ показывает одноразовый код из 4 цифр, новый на каждую попытку, и строки «удаляй <код> <путь>»
-// («удаляй ветку <код> <имя>» для веток). Засчитывается только строка из сообщения человека (origin.kind из
-// HUMAN_ORIGINS) с кодом последнего отказа; принятая цель уходит из ожидания, так что повтор той же строки
-// ничего не даёт. Подтверждение пропускает одну команду и живёт CONFIRM_TTL_MS.
+// Отказ показывает код из 4 цифр и строки «удаляй <код> <путь>» («удаляй ветку <код> <имя>» для веток).
+// 0.3.0 (2026-10-23): код выдаётся один раз на цель и не меняется, сколько бы раз агент ни повторял команду;
+// он действует PENDING_TTL_MS после последнего отказа по этой цели, пока владелец не ответит. Раньше ожидание было
+// одной ячейкой на сессию и жило 10 минут: ответ владельца через 10-15 минут и любой отказ по другому пути
+// (delete-guard.log 2026-10-23: коды 3606, 7495, 1619) давали «нет ожидающего отказа», хотя строка была верной.
+// Засчитывается только строка из сообщения человека (origin.kind из HUMAN_ORIGINS) с кодом этой цели;
+// принятая цель уходит из ожидания, так что повтор той же строки ничего не даёт. Подтверждение пропускает одну
+// команду и живёт CONFIRM_TTL_MS. Время берётся из $.clock.now() (в тестах его двигает mock.clock).
 // Всё пишется в D:\claude-mods\_logs\delete-guard.log.
 const MOD = 'delete-guard'
-const CONFIRM_TTL_MS = 10 * 60 * 1000
+const CONFIRM_TTL_MS = 30 * 60 * 1000          // подтверждённая цель ждёт своей команды
+const PENDING_TTL_MS = 30 * 60 * 1000          // код отказа действует после последнего отказа по цели
 const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'sdk'])   // sdk: так может прийти сообщение из VS Code, kind пишется в журнал
 const CONFIRM_LINE = /^\s*удаляй\s+(ветку\s+)?(\d{4})\s+(.+?)\s*$/gimu
 const BRANCH = 'ветку '
 
-type Pending = { code: string; keys: string[]; at: number }
+type PendingItem = { code: string; at: number }
+type Pending = { items: Record<string, PendingItem>; at: number }   // at: последний отказ, по нему store чистит просроченное
+
+// Время: $.clock.now() (в тестах подменяется mock.clock), без него системное.
+async function nowMs($: EngineInterface): Promise<number> {
+  try { const t = await $.clock.now(); if (typeof t === 'number') return t } catch { /* часов нет */ }
+  return Date.now()
+}
 
 function norm(key: string): string {
   return key.trim().replace(/^['"«]+|['"»]+$/g, '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
@@ -329,8 +341,8 @@ async function sput($: EngineInterface, name: string, value: unknown): Promise<v
   const key = await sessionKey($, name)
   if (value === null) await $.store.delete(key)
   else await $.store.set(key, value)
-  const now = Date.now()
-  const old = (n: unknown) => typeof n !== 'number' || !(now - n < CONFIRM_TTL_MS)
+  const now = await nowMs($)
+  const old = (n: unknown) => typeof n !== 'number' || !(now - n < Math.max(CONFIRM_TTL_MS, PENDING_TTL_MS))
   for (const k of await $.store.keys()) {
     if (k === key || !/^(pending|confirmed)(:|$)/.test(k)) continue
     const v = await $.store.get(k) as Record<string, unknown> | null | undefined
@@ -342,14 +354,31 @@ async function sput($: EngineInterface, name: string, value: unknown): Promise<v
 async function confirmed($: EngineInterface): Promise<Record<string, number>> {
   const v = await sget($, 'confirmed')
   const out: Record<string, number> = v && typeof v === 'object' ? { ...(v as Record<string, number>) } : {}
-  const now = Date.now()
+  const now = await nowMs($)
   for (const k of Object.keys(out)) if (!(now - out[k] < CONFIRM_TTL_MS)) delete out[k]
   return out
 }
 
-async function pending($: EngineInterface): Promise<Pending | null> {
-  const v = await sget($, 'pending') as Pending | undefined | null
-  return v && typeof v.code === 'string' && Array.isArray(v.keys) && Date.now() - v.at < CONFIRM_TTL_MS ? { ...v, keys: [...v.keys] } : null
+// Ожидающие цели своей сессии: путь -> код и время последнего отказа. Просроченные отбрасываются.
+// Запись версии 0.2.x ({code, keys, at}) читается как есть, чтобы обновление не потеряло живой отказ.
+async function pendingItems($: EngineInterface): Promise<Record<string, PendingItem>> {
+  const v = await sget($, 'pending') as { items?: Record<string, PendingItem>; code?: unknown; keys?: unknown; at?: unknown } | undefined | null
+  const now = await nowMs($)
+  const live = (at: unknown): at is number => typeof at === 'number' && now - at < PENDING_TTL_MS
+  const out: Record<string, PendingItem> = Object.create(null)
+  if (v && typeof v === 'object') {
+    if (v.items && typeof v.items === 'object') {
+      for (const [k, it] of Object.entries(v.items)) if (it && typeof it.code === 'string' && live(it.at)) out[k] = { code: it.code, at: it.at }
+    } else if (typeof v.code === 'string' && Array.isArray(v.keys) && live(v.at)) {
+      for (const k of v.keys) if (typeof k === 'string') out[k] = { code: v.code, at: v.at }
+    }
+  }
+  return out
+}
+
+async function savePending($: EngineInterface, items: Record<string, PendingItem>): Promise<void> {
+  const ats = Object.values(items).map(i => i.at)
+  await sput($, 'pending', ats.length ? { items: { ...items }, at: Math.max(...ats) } satisfies Pending : null)
 }
 
 async function guardLog($: EngineInterface, line: string) {
@@ -379,11 +408,17 @@ async function gate($: EngineInterface, command: string, shell: Shell): Promise<
   const ok = await confirmed($)
   const need = keys.filter(k => ok[k] === undefined)
   if (need.length) {
-    const code = newCode()
-    await sput($, 'pending', { code, keys: need, at: Date.now() } satisfies Pending)
-    await guardLog($, `${shell}: отказ, код ${code}, ждёт подтверждения ${need.length} из ${keys.length}; ${command.slice(0, 200)}`)
+    // Код цели выдаётся один раз: повтор команды и отказ по другим путям его не меняют и не стирают.
+    const now = await nowMs($)
+    const items = await pendingItems($)
+    const fresh = need.filter(k => !items[k]).length
+    const batch = need.map(k => items[k]?.code).find(Boolean) ?? newCode()     // новые цели пачки берут общий код
+    for (const k of need) items[k] = { code: items[k]?.code ?? batch, at: now }  // at обновляется: срок считается от последнего отказа
+    await savePending($, items)
+    const code = items[need[0]].code
+    await guardLog($, `${shell}: отказ, код ${code}${fresh ? '' : ' (прежний)'}, ждёт подтверждения ${need.length} из ${keys.length}, новых кодов ${fresh}; ${command.slice(0, 200)}`)
     $.ui.status(`delete-guard: удаление ждёт подтверждения в чате, код ${code}`)
-    return { deny: `delete-guard: удаление только после подтверждения в чате, кнопкам не верю. Код ${code}.\n${summary}\nЧтобы удалить, владелец сам пишет в чат эти строки (код действует только для этого отказа):\n${need.map(k => confirmLine(code, shownAs.get(k) ?? k)).join('\n')}` }
+    return { deny: `delete-guard: удаление только после подтверждения в чате, кнопкам не верю. Код ${code}.\n${summary}\nЧтобы удалить, владелец сам пишет в чат эти строки (код один на цель, при повторе команды не меняется, действует ${PENDING_TTL_MS / 60000} минут после последнего отказа; отвечать можно в любой момент этого срока):\n${need.map(k => confirmLine(items[k].code, shownAs.get(k) ?? k)).join('\n')}` }
   }
   for (const k of keys) delete ok[k]                                // одноразово: следующая команда снова спросит
   await sput($, 'confirmed', Object.keys(ok).length ? ok : null)
@@ -397,20 +432,22 @@ async function acceptLines($: EngineInterface, text: string, kind: string): Prom
   const lines = [...text.matchAll(CONFIRM_LINE)]
   if (!lines.length) return
   const human = HUMAN_ORIGINS.has(kind)
-  const p = await pending($)
+  const items = await pendingItems($)
   const ok = await confirmed($)
+  const now = await nowMs($)
   const took: string[] = [], refused: string[] = []
   for (const m of lines) {
     const key = norm((m[1] ? BRANCH : '') + m[3])
-    const why = !human ? 'не человек' : !p ? 'нет ожидающего отказа' : m[2] !== p.code ? `код ${m[2]} не тот` : !p.keys.includes(key) ? 'этой цели нет в отказе' : ''
-    if (why || !p) { refused.push(`${m[2]} ${key} (${why})`); continue }
-    ok[key] = Date.now()
-    p.keys = p.keys.filter(k => k !== key)
+    const it = items[key]
+    const why = !human ? 'не человек' : !it ? `отказа по этой цели нет (не запрашивалась или прошло больше ${PENDING_TTL_MS / 60000} минут)` : m[2] !== it.code ? `код ${m[2]} не тот` : ''
+    if (why) { refused.push(`${m[2]} ${key} (${why})`); continue }
+    ok[key] = now
+    delete items[key]
     took.push(key)
   }
-  if (took.length && p) {
+  if (took.length) {
     await sput($, 'confirmed', ok)
-    await sput($, 'pending', p.keys.length ? p : null)
+    await savePending($, items)
   }
   await guardLog($, `чат (origin ${kind}): принято ${took.length}${took.length ? `: ${took.join(' | ')}` : ''}${refused.length ? `; не принято: ${refused.join(' | ')}` : ''}`.slice(0, 600))
 }

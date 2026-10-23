@@ -49,7 +49,14 @@ describe('разбор команд', () => {
 function world(on: On, ran: { n: number }, asked: { n: number }) {
   mock.env(on, { USERPROFILE: 'C:\\Users\\T' })
   mock.store(on)
-  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify([{ path: 'D:\\t\\a.txt', kind: 'file', files: 1, bytes: 2048 }]), stderr: '' } }))
+  const clock = mock.clock(on)
+  // Подсчёт файлов: каждый путь из скрипта считается файлом в 2 КБ. Остальные запуски (журнал) отвечают пусто.
+  on('process.run', (_$, e) => {
+    const m = /ConvertFrom-Json '(.*)'/.exec(e.argv[e.argv.length - 1] ?? '')
+    if (!m) return { value: { exitCode: 0, stdout: '', stderr: '' } }
+    const paths = JSON.parse(m[1].replace(/''/g, "'")) as string[]
+    return { value: { exitCode: 0, stdout: JSON.stringify(paths.map(p => ({ path: p, kind: 'file', files: 1, bytes: 2048 }))), stderr: '' } }
+  })
   on('tool.call', { tool: 'AskUserQuestion' }, ($, e) => {
     asked.n++
     return { result: { questions: e.questions, answers: { [e.questions[0].question]: 'Удалить' } } }
@@ -59,6 +66,7 @@ function world(on: On, ran: { n: number }, asked: { n: number }) {
     return { result: { stdout: 'ok', stderr: '', interrupted: false } }
   })
   on('prompt.submit', (_$, e) => ({ text: e.text }))
+  return clock
 }
 
 type Origin = { kind: 'composer' } | { kind: 'task-notification' } | { kind: 'plugin'; name: string; asUser?: true }
@@ -112,15 +120,17 @@ describe('подтверждение в чате', () => {
     await $.tool.call({ tool: 'PowerShell', command: DEL })
     expect(ran.n).toBe(0)
   })
-  test('старый код (из прошлого отказа): отказ', async ($, on) => {
+  test('неверный код при верном пути: отказ, цель остаётся ждать верный', async ($, on) => {
     const ran = { n: 0 }, asked = { n: 0 }
     world(on, ran, asked)
-    const old = codeOf(await $.tool.call({ tool: 'PowerShell', command: DEL }))
-    let fresh = old
-    while (fresh === old) fresh = codeOf(await $.tool.call({ tool: 'PowerShell', command: DEL }))
-    await say($, `удаляй ${old} D:\\t\\a.txt`)
+    const code = codeOf(await $.tool.call({ tool: 'PowerShell', command: DEL }))
+    const wrong = code === '1234' ? '4321' : '1234'
+    await say($, `удаляй ${wrong} D:\\t\\a.txt`)
     await $.tool.call({ tool: 'PowerShell', command: DEL })
     expect(ran.n).toBe(0)
+    await say($, `удаляй ${code} D:\\t\\a.txt`)           // верный код после неверного всё ещё работает
+    await $.tool.call({ tool: 'PowerShell', command: DEL })
+    expect(ran.n).toBe(1)
   })
   test('чужой код (не тот путь): отказ', async ($, on) => {
     const ran = { n: 0 }, asked = { n: 0 }
@@ -191,6 +201,159 @@ describe('подтверждение в чате', () => {
     const r = await $.tool.call({ tool: 'PowerShell', command: 'Remove-Item $target' })
     expect(codeOf(r)).toBe('')
     expect(JSON.stringify(r)).toContain('подтвердить нельзя')
+    expect(ran.n).toBe(0)
+  })
+})
+
+// 0.3.0: код один на цель и живёт 30 минут после последнего отказа. Причина (delete-guard.log 2026-10-23):
+// владелец отвечал через 10-15 минут, а повтор команды и отказ по другому пути меняли или стирали код.
+const MIN = 60 * 1000
+const A = 'Remove-Item D:\\t\\a.txt', B = 'Remove-Item D:\\t\\b.txt'
+const call = ($: Eng, command: string) => $.tool.call({ tool: 'PowerShell', command })
+
+// Отказы по A и B с разными кодами. Math.random в песочнице только для чтения, поэтому при редком совпадении двух
+// случайных кодов берётся следующая сессия (состояние у каждой своё).
+async function distinct($: Eng, on: On): Promise<{ a: string; b: string }> {
+  let sid = 0
+  on('session.id', () => ({ value: `S${sid}` }))
+  for (; sid < 20; sid++) {
+    const a = codeOf(await call($, A)), b = codeOf(await call($, B))
+    if (a !== b) return { a, b }
+  }
+  throw new Error('20 пар кодов подряд совпали')
+}
+
+describe('код один на цель, срок 30 минут', () => {
+  test('сценарий владельца: агент просит, одна строка, файл удалён; без строки не проходит', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const code = codeOf(await call($, DEL))
+    expect(ran.n).toBe(0)
+    await call($, DEL)                                              // агент повторяет без строки владельца: всё ещё нет
+    expect(ran.n).toBe(0)
+    await say($, `удаляй ${code} D:\\t\\a.txt`)                      // владелец пишет один раз
+    await call($, DEL)
+    expect(ran.n).toBe(1)
+  })
+  test('повтор команды не меняет код: строка с первым кодом принимается', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const first = codeOf(await call($, DEL))
+    for (let i = 0; i < 4; i++) expect(codeOf(await call($, DEL))).toBe(first)
+    await say($, `удаляй ${first} D:\\t\\a.txt`)
+    await call($, DEL)
+    expect(ran.n).toBe(1)
+  })
+  test('ответ через 25 минут принимается (раньше было 10)', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    const clock = world(on, ran, asked)
+    const code = codeOf(await call($, DEL))
+    await clock.advance(25 * MIN)
+    await say($, `удаляй ${code} D:\\t\\a.txt`)
+    await call($, DEL)
+    expect(ran.n).toBe(1)
+  })
+  test('через 31 минуту без повторов код просрочен: строка не принимается', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    const clock = world(on, ran, asked)
+    const code = codeOf(await call($, DEL))
+    await clock.advance(31 * MIN)
+    await say($, `удаляй ${code} D:\\t\\a.txt`)
+    await call($, DEL)
+    expect(ran.n).toBe(0)
+  })
+  test('повтор команды продлевает срок: отказ на 25-й минуте, строка на 50-й принимается', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    const clock = world(on, ran, asked)
+    const code = codeOf(await call($, DEL))
+    await clock.advance(25 * MIN)
+    expect(codeOf(await call($, DEL))).toBe(code)
+    await clock.advance(25 * MIN)
+    await say($, `удаляй ${code} D:\\t\\a.txt`)
+    await call($, DEL)
+    expect(ran.n).toBe(1)
+  })
+  test('после строки команда должна пройти в течение 30 минут, иначе снова отказ', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    const clock = world(on, ran, asked)
+    const code = codeOf(await call($, DEL))
+    await say($, `удаляй ${code} D:\\t\\a.txt`)
+    await clock.advance(25 * MIN)
+    await call($, DEL)
+    expect(ran.n).toBe(1)
+    const code2 = codeOf(await call($, DEL))                       // подтверждение одноразовое, это уже новый запрос
+    await say($, `удаляй ${code2} D:\\t\\a.txt`)
+    await clock.advance(31 * MIN)
+    await call($, DEL)
+    expect(ran.n).toBe(1)
+  })
+  test('отказ по другому пути не стирает ожидание первого', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const { a, b } = await distinct($, on)                          // отказ по B раньше затирал ожидание A
+    await say($, `удаляй ${a} D:\\t\\a.txt`)
+    await call($, A)
+    expect(ran.n).toBe(1)                                           // A прошёл
+    await call($, B)
+    expect(ran.n).toBe(1)                                           // B без своей строки не прошёл
+    await say($, `удаляй ${b} D:\\t\\b.txt`)
+    await call($, B)
+    expect(ran.n).toBe(2)
+  })
+  test('код одной цели не подходит другой', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const { a } = await distinct($, on)
+    await say($, `удаляй ${a} D:\\t\\b.txt`)                         // код A на пути B
+    await call($, B)
+    expect(ran.n).toBe(0)
+  })
+  test('пачка файлов из одного запроса: общий код, три строки, команда проходит с первого раза', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const cmd = 'Remove-Item D:\\t\\a.txt, D:\\t\\b.txt, D:\\t\\c.txt'
+    const r = await call($, cmd)
+    const code = codeOf(r)
+    const text = JSON.stringify(r)
+    for (const f of ['a', 'b', 'c']) expect(text).toContain(`удаляй ${code} D:\\\\t\\\\${f}.txt`)
+    await say($, ['a', 'b', 'c'].map(f => `удаляй ${code} D:\\t\\${f}.txt`).join('\n'))
+    await call($, cmd)
+    expect(ran.n).toBe(1)
+  })
+  test('пачка: если владелец подтвердил не все файлы, команда не проходит и ждёт остальные с тем же кодом', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const cmd = 'Remove-Item D:\\t\\a.txt, D:\\t\\b.txt'
+    const code = codeOf(await call($, cmd))
+    await say($, `удаляй ${code} D:\\t\\a.txt`)
+    const r = await call($, cmd)
+    expect(ran.n).toBe(0)
+    expect(codeOf(r)).toBe(code)                                    // осталась одна цель, код тот же
+    expect(JSON.stringify(r)).not.toContain(`удаляй ${code} D:\\\\t\\\\a.txt`)   // строка для a уже принята
+    expect(JSON.stringify(r)).toContain(`удаляй ${code} D:\\\\t\\\\b.txt`)
+    await say($, `удаляй ${code} D:\\t\\b.txt`)
+    await call($, cmd)
+    expect(ran.n).toBe(1)
+  })
+  test('ветка тоже держит код между повторами', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    const clock = world(on, ran, asked)
+    const cmd = 'git branch -D feature-x'
+    const code = codeOf(await call($, cmd))
+    await clock.advance(20 * MIN)
+    expect(codeOf(await call($, cmd))).toBe(code)
+    await say($, `удаляй ветку ${code} feature-x`)
+    await call($, cmd)
+    expect(ran.n).toBe(1)
+  })
+  test('защита та же: строка от мода и от фоновой задачи не принимается и через 20 минут', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    const clock = world(on, ran, asked)
+    const code = codeOf(await call($, DEL))
+    await clock.advance(20 * MIN)
+    await say($, `удаляй ${code} D:\\t\\a.txt`, { kind: 'plugin', name: 'other-mod', asUser: true })
+    await say($, `удаляй ${code} D:\\t\\a.txt`, { kind: 'task-notification' })
+    await call($, DEL)
     expect(ran.n).toBe(0)
   })
 })
