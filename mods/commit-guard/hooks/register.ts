@@ -1,7 +1,7 @@
 // commit-guard: страж коммита и пуша (Windows, PowerShell и Bash).
 // Перед `git commit`: в индексе нет .env, файлов из .gitignore и ключей; там, где в корне репозитория есть
 // scripts\mirror-skills.ps1 (agent-rules), он же с -Check должен вернуть 0.
-// Перед `git push` и `gh pr create`: репозиторий приватный (`gh repo view --json isPrivate`).
+// Перед `git push` и `gh pr create`: репозиторий приватный (`gh repo view --json isPrivate`), кроме списка PUBLIC_OK (0.5.0).
 // Перед `git push` ещё (0.4.0): у ветки нет влитого или закрытого PR без открытого (`gh pr list --head`), правило 8.12.
 // `gh pr merge <номер>` идёт только после строки «вливай <код> <номер>» в чате. Внешние программы запускаются списком аргументов
 // ($.process.run), без bash и sh. Сбой самой проверки блокирует команду (.catch), а не пропускает её.
@@ -90,12 +90,26 @@ async function checkCommit($: EngineInterface, f: Found, command: string): Promi
   return { ok: true, note }
 }
 
+// Репозитории, которые публичны намеренно (0.5.0, 2026-10-23, решение владельца): пуш и `gh pr create` в них не
+// блокируются из-за публичности. Все остальные проверки (PR ветки, ключи в индексе, подтверждение мерджа) остаются.
+// Имя владелец/репозиторий, регистр не важен. Добавить репозиторий: дописать строку сюда и поднять версию.
+export const PUBLIC_OK = ['Iturup1606/razbor-pr']
+
+export function isPublicOk(nameWithOwner: string): boolean {
+  const n = String(nameWithOwner).trim().toLowerCase()
+  return !!n && PUBLIC_OK.some(x => x.toLowerCase() === n)
+}
+
 async function checkPrivate($: EngineInterface, f: Found): Promise<Verdict> {
-  const r = await run($, ['gh', 'repo', 'view', '--json', 'isPrivate', '--jq', '.isPrivate'], f.dir)
+  const r = await run($, ['gh', 'repo', 'view', '--json', 'isPrivate,nameWithOwner'], f.dir)
   if (r.exitCode !== 0) return { ok: false, reason: `не смог проверить приватность (gh repo view): ${(r.stderr || r.stdout).trim().slice(0, 200)}` }
-  const v = r.stdout.trim()
-  if (v === 'true') return { ok: true, note: 'репозиторий private' }
-  return { ok: false, reason: v === 'false' ? 'репозиторий публичный' : `gh ответил непонятно: ${v.slice(0, 80)}` }
+  let info: { isPrivate?: unknown; nameWithOwner?: unknown }
+  try { info = JSON.parse(r.stdout.trim()) } catch { return { ok: false, reason: `gh ответил непонятно: ${r.stdout.trim().slice(0, 80)}` } }
+  if (info.isPrivate === true) return { ok: true, note: 'репозиторий private' }
+  if (info.isPrivate !== false) return { ok: false, reason: `gh ответил непонятно: ${r.stdout.trim().slice(0, 80)}` }
+  const name = String(info.nameWithOwner ?? '')
+  if (isPublicOk(name)) return { ok: true, note: `репозиторий ${name} публичный намеренно (список PUBLIC_OK)` }
+  return { ok: false, reason: `репозиторий ${name || '(имя неизвестно)'} публичный и не в списке намеренно публичных (PUBLIC_OK в hooks/register.ts)` }
 }
 
 // Пуш в ветку, PR которой уже влит или закрыт (0.4.0, 2026-10-23; правило 8.12 golden-rules). Поймано на PR #105
