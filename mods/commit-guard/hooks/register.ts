@@ -2,6 +2,7 @@
 // Перед `git commit`: в индексе нет .env, файлов из .gitignore и ключей; там, где в корне репозитория есть
 // scripts\mirror-skills.ps1 (agent-rules), он же с -Check должен вернуть 0.
 // Перед `git push` и `gh pr create`: репозиторий приватный (`gh repo view --json isPrivate`).
+// Перед `git push` ещё (0.4.0): у ветки нет влитого или закрытого PR без открытого (`gh pr list --head`), правило 8.12.
 // `gh pr merge <номер>` идёт только после строки «вливай <код> <номер>» в чате. Внешние программы запускаются списком аргументов
 // ($.process.run), без bash и sh. Сбой самой проверки блокирует команду (.catch), а не пропускает её.
 
@@ -95,6 +96,68 @@ async function checkPrivate($: EngineInterface, f: Found): Promise<Verdict> {
   const v = r.stdout.trim()
   if (v === 'true') return { ok: true, note: 'репозиторий private' }
   return { ok: false, reason: v === 'false' ? 'репозиторий публичный' : `gh ответил непонятно: ${v.slice(0, 80)}` }
+}
+
+// Пуш в ветку, PR которой уже влит или закрыт (0.4.0, 2026-10-23; правило 8.12 golden-rules). Поймано на PR #105
+// (2026-10-18): после squash-мерджа два коммита ушли в ту же ветку и в main не попали. Пока у ветки есть открытый PR,
+// пуш разрешён: проверяется только случай «PR был, открытого нет».
+const PUSH_VALUE_FLAGS = new Set(['-o', '--push-option', '--receive-pack', '--exec', '--repo'])
+const PUSH_NO_BRANCH_FLAGS = new Set(['-d', '--delete', '--all', '--mirror', '--tags', '--prune'])
+const UNCHECKED_BRANCHES = new Set(['main', 'master'])
+
+// Какие ветки на сервере затронет `git push ...`: из refspec (локальная:серверная → серверная; HEAD и отсутствие
+// refspec → текущая ветка, head=true). null — проверять нечего (удаление, --all, --mirror, --tags).
+export function pushRefs(line: string): { refs: string[]; head: boolean } | null {
+  const words = (line.replace(/^[\s\S]*?\bpush\b/i, '').match(/"[^"]*"|'[^']*'|[^\s;&|]+/g) ?? []).map(unquote)
+  const pos: string[] = []
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]
+    if (PUSH_NO_BRANCH_FLAGS.has(w)) return null
+    if (w.startsWith('-')) { if (PUSH_VALUE_FLAGS.has(w)) i++; continue }
+    pos.push(w)
+  }
+  const specs = pos.slice(1)                                       // первое слово — remote
+  if (!specs.length) return { refs: [], head: true }
+  const refs: string[] = []
+  let head = false
+  for (const s of specs) {
+    const dst = s.replace(/^\+/, '').split(':').pop() ?? ''
+    const name = dst.replace(/^refs\/heads\//, '')
+    if (!name || name === 'HEAD') head = true
+    else if (!name.startsWith('refs/')) refs.push(name)
+  }
+  return { refs, head }
+}
+
+async function checkPush($: EngineInterface, f: Found, command: string): Promise<Verdict> {
+  const priv = await checkPrivate($, f)
+  if (!priv.ok) return priv
+  const what = command.slice(f.at).split(/[;\n]|&&|\|\|/)[0]
+  const t = pushRefs(what)
+  if (!t) return { ok: true, note: `${priv.note}, ветки не проверяю (удаление, --all, --mirror, --tags)` }
+  const branches = new Set(t.refs)
+  if (t.head) {
+    const cur = await run($, ['git', 'rev-parse', '--abbrev-ref', 'HEAD'], f.dir)
+    if (cur.exitCode !== 0) return { ok: false, reason: `не смог узнать текущую ветку (git rev-parse): ${(cur.stderr || cur.stdout).trim().slice(0, 200)}` }
+    const name = cur.stdout.trim()
+    if (name && name !== 'HEAD') branches.add(name)
+  }
+  for (const b of branches) {
+    if (UNCHECKED_BRANCHES.has(b)) continue
+    const r = await run($, ['gh', 'pr', 'list', '--head', b, '--state', 'all', '--json', 'number,state', '--limit', '30'], f.dir)
+    if (r.exitCode !== 0) return { ok: false, reason: `не смог проверить PR ветки ${b} (gh pr list): ${(r.stderr || r.stdout).trim().slice(0, 200)}` }
+    let prs: { number: number; state: string }[]
+    try { prs = JSON.parse(r.stdout.trim() || '[]') } catch { return { ok: false, reason: `gh pr list ответил непонятно для ветки ${b}: ${r.stdout.trim().slice(0, 80)}` } }
+    if (!Array.isArray(prs)) return { ok: false, reason: `gh pr list ответил непонятно для ветки ${b}` }
+    if (prs.some(p => p.state === 'OPEN')) continue
+    const done = prs.filter(p => p.state === 'MERGED' || p.state === 'CLOSED')
+    if (done.length) {
+      const list = done.map(p => `#${p.number} ${p.state === 'MERGED' ? 'влит' : 'закрыт'}`).join(', ')
+      await guardLog($, `push: отказ, ветка ${b}, PR ${list}; ${what.trim().slice(0, 150)}`)
+      return { ok: false, reason: `ветка ${b}: её PR уже закончился (${list}), открытого нет. Правило 8.12: в такую ветку не пушим, новые коммиты уходят в потерю. Сделай новую ветку от свежего origin/main (git fetch origin main; git worktree add -b <новая> <папка> origin/main), перенеси коммиты через git cherry-pick, открой отдельный PR.` }
+    }
+  }
+  return { ok: true, note: `${priv.note}, PR веток ${[...branches].join(', ') || '-'} ок` }
 }
 
 // Подтверждение мерджа в чате (2026-10-19): в VS Code вопрос $.ui.ask delete-guard трижды вернул «Удалить», хотя
@@ -266,6 +329,7 @@ async function guard($: EngineInterface, command: string): Promise<Verdict | nul
   for (const f of found) {
     const v = f.kind === 'commit' ? await checkCommit($, f, command)
       : f.kind === 'merge' ? await checkMerge($, f, command)
+      : f.kind === 'push' ? await checkPush($, f, command)
       : await checkPrivate($, f)
     if (!v.ok) return { ok: false, reason: `${f.kind}: ${v.reason}` }
     notes.push(`${f.kind}: ${v.note}`)
