@@ -3,7 +3,7 @@
 // проверяется: ему нужен настоящий git. Пуш в ветку с закончившимся PR (0.4.0) проверяется на записанных ответах gh и git.
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { prNumber, pushRefs, scan } from '../hooks/register'
+import { PUBLIC_OK, isPublicOk, prNumber, pushRefs, scan } from '../hooks/register'
 
 function world(on: On, ran: { n: number }, asked: { n: number }) {
   mock.store(on)
@@ -247,13 +247,19 @@ describe('код один на PR, срок 30 минут', () => {
 })
 
 // Пуш в ветку с влитым или закрытым PR (0.4.0, правило 8.12): ответы gh и git записаны.
-function pushWorld(on: On, ran: { n: number }, prs: string | null, calls: string[], branch = 'feature-x') {
+type Repo = { isPrivate: boolean | string; nameWithOwner: string } | 'fail' | 'junk'
+const PRIVATE_REPO: Repo = { isPrivate: true, nameWithOwner: 'Iturup1606/agent-rules' }
+
+function pushWorld(on: On, ran: { n: number }, prs: string | null, calls: string[], branch = 'feature-x', repo: Repo = PRIVATE_REPO) {
   mock.store(on)
   mock.clock(on)
   on('process.run', (_$, e) => {
     const a = e.argv.join(' ')
     calls.push(a)
-    if (a.startsWith('gh repo view')) return { value: { exitCode: 0, stdout: 'true\n', stderr: '' } }
+    if (a.startsWith('gh repo view')) {
+      if (repo === 'fail') return { value: { exitCode: 1, stdout: '', stderr: 'no remotes' } }
+      return { value: { exitCode: 0, stdout: repo === 'junk' ? 'ok' : JSON.stringify(repo) + '\n', stderr: '' } }
+    }
     if (a.startsWith('git rev-parse --abbrev-ref HEAD')) return { value: { exitCode: 0, stdout: `${branch}\n`, stderr: '' } }
     if (a.startsWith('gh pr list')) return { value: prs === null ? { exitCode: 1, stdout: '', stderr: 'boom' } : { exitCode: 0, stdout: prs, stderr: '' } }
     return { value: { exitCode: 0, stdout: '', stderr: '' } }
@@ -346,4 +352,77 @@ describe('пуш в ветку с закончившимся PR (правило 
     expect(r).toContain('ветка a')
     expect(ran.n).toBe(0)
   })
+})
+
+// Репозитории, публичные намеренно (0.5.0): пуш не блокируется из-за публичности, остальные проверки остаются.
+describe('публичные репозитории: список PUBLIC_OK', () => {
+  test('в списке razbor-pr; сравнение без учёта регистра и пробелов, чужие и пустые имена не проходят', () => {
+    expect(PUBLIC_OK).toContain('Iturup1606/razbor-pr')
+    expect(isPublicOk('Iturup1606/razbor-pr')).toBe(true)
+    expect(isPublicOk(' iturup1606/RAZBOR-PR ')).toBe(true)
+    expect(isPublicOk('Iturup1606/agent-rules')).toBe(false)
+    expect(isPublicOk('Iturup1606/razbor-pr-fork')).toBe(false)
+    expect(isPublicOk('')).toBe(false)
+  })
+
+  test('приватный репозиторий: пуш проходит', async ($, on) => {
+    const ran = { n: 0 }, calls: string[] = []
+    pushWorld(on, ran, '[]', calls, 'feature-x', { isPrivate: true, nameWithOwner: 'Iturup1606/agent-rules' })
+    await $.tool.call({ tool: 'PowerShell', command: 'git push -u origin feature-x' })
+    expect(ran.n).toBe(1)
+  })
+
+  test('публичный репозиторий не из списка: пуш заблокирован, причина с именем', async ($, on) => {
+    const ran = { n: 0 }, calls: string[] = []
+    pushWorld(on, ran, '[]', calls, 'feature-x', { isPrivate: false, nameWithOwner: 'Iturup1606/site-x' })
+    const r = JSON.stringify(await $.tool.call({ tool: 'PowerShell', command: 'git push -u origin feature-x' }))
+    expect(r).toContain('Iturup1606/site-x')
+    expect(r).toContain('PUBLIC_OK')
+    expect(ran.n).toBe(0)
+    expect(calls.some(c => c.startsWith('gh pr list'))).toBe(false)
+  })
+
+  test('публичный репозиторий из списка: пуш проходит', async ($, on) => {
+    const ran = { n: 0 }, calls: string[] = []
+    pushWorld(on, ran, '[]', calls, 'feat/x', { isPrivate: false, nameWithOwner: 'Iturup1606/razbor-pr' })
+    await $.tool.call({ tool: 'PowerShell', command: 'git push -u origin feat/x' })
+    expect(ran.n).toBe(1)
+  })
+
+  test('публичный репозиторий из списка: gh pr create тоже проходит', async ($, on) => {
+    const ran = { n: 0 }, calls: string[] = []
+    pushWorld(on, ran, '[]', calls, 'feat/x', { isPrivate: false, nameWithOwner: 'Iturup1606/razbor-pr' })
+    await $.tool.call({ tool: 'PowerShell', command: 'gh pr create --base main --title t --body b' })
+    expect(ran.n).toBe(1)
+  })
+
+  test('публичный из списка, но у ветки влитый PR: проверка 8.12 остаётся, пуш заблокирован', async ($, on) => {
+    const ran = { n: 0 }, calls: string[] = []
+    pushWorld(on, ran, MERGED_105, calls, 'feat/x', { isPrivate: false, nameWithOwner: 'Iturup1606/razbor-pr' })
+    const r = JSON.stringify(await $.tool.call({ tool: 'PowerShell', command: 'git push origin feat/x' }))
+    expect(r).toContain('#105 влит')
+    expect(ran.n).toBe(0)
+  })
+
+  test('публичный из списка: мердж по-прежнему только после строки с кодом', async ($, on) => {
+    const ran = { n: 0 }, calls: string[] = []
+    pushWorld(on, ran, '[]', calls, 'feat/x', { isPrivate: false, nameWithOwner: 'Iturup1606/razbor-pr' })
+    const r = JSON.stringify(await $.tool.call({ tool: 'PowerShell', command: 'gh pr merge 5 --squash' }))
+    expect(r).toMatch(/Код \d{4}/)
+    expect(ran.n).toBe(0)
+  })
+
+  const bad: [string, Repo][] = [
+    ['gh завершился с ошибкой', 'fail'],
+    ['ответ не JSON', 'junk'],
+    ['isPrivate строкой «false»', { isPrivate: 'false', nameWithOwner: 'Iturup1606/razbor-pr' }],
+  ]
+  for (const [label, repo] of bad) {
+    test(`проверка приватности не удалась (${label}): пуш заблокирован`, async ($, on) => {
+      const ran = { n: 0 }, calls: string[] = []
+      pushWorld(on, ran, '[]', calls, 'feat/x', repo)
+      await $.tool.call({ tool: 'PowerShell', command: 'git push origin feat/x' })
+      expect(ran.n).toBe(0)
+    })
+  }
 })
