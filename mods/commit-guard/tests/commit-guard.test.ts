@@ -7,6 +7,7 @@ import { prNumber, scan } from '../hooks/register'
 
 function world(on: On, ran: { n: number }, asked: { n: number }) {
   mock.store(on)
+  const clock = mock.clock(on)
   on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '' } }))
   on('tool.call', { tool: 'AskUserQuestion' }, (_$, e) => {
     asked.n++
@@ -17,6 +18,7 @@ function world(on: On, ran: { n: number }, asked: { n: number }) {
     return { result: { stdout: 'ok', stderr: '', interrupted: false } }
   })
   on('prompt.submit', (_$, e) => ({ text: e.text }))
+  return clock
 }
 
 type Origin = { kind: 'composer' } | { kind: 'task-notification' } | { kind: 'plugin'; name: string; asUser?: true }
@@ -75,15 +77,17 @@ describe('подтверждение мерджа в чате', () => {
     await $.tool.call({ tool: 'PowerShell', command: MERGE })
     expect(ran.n).toBe(0)
   })
-  test('старый код (из прошлого отказа): отказ', async ($, on) => {
+  test('неверный код при верном PR: отказ, PR остаётся ждать верный', async ($, on) => {
     const ran = { n: 0 }, asked = { n: 0 }
     world(on, ran, asked)
-    const old = codeOf(await $.tool.call({ tool: 'PowerShell', command: MERGE }))
-    let fresh = old
-    while (fresh === old) fresh = codeOf(await $.tool.call({ tool: 'PowerShell', command: MERGE }))
-    await say($, `вливай ${old} 108`)
+    const code = codeOf(await $.tool.call({ tool: 'PowerShell', command: MERGE }))
+    const wrong = code === '1234' ? '4321' : '1234'
+    await say($, `вливай ${wrong} 108`)
     await $.tool.call({ tool: 'PowerShell', command: MERGE })
     expect(ran.n).toBe(0)
+    await say($, `вливай ${code} 108`)                       // верный код после неверного всё ещё работает
+    await $.tool.call({ tool: 'PowerShell', command: MERGE })
+    expect(ran.n).toBe(1)
   })
   test('верный код, но другой номер PR: отказ', async ($, on) => {
     const ran = { n: 0 }, asked = { n: 0 }
@@ -115,5 +119,129 @@ describe('подтверждение мерджа в чате', () => {
     await say($, `вливай ${code} 108`)
     await $.tool.call({ tool: 'PowerShell', command: MERGE })
     expect(ran.n).toBe(1)
+  })
+})
+
+// 0.3.0: код один на PR и живёт 30 минут после последнего отказа (причина: delete-guard.log 2026-10-23, там то же самое
+// сломало подтверждение удаления: ответ через 10-15 минут, повтор команды и отказ по другому делу).
+const MIN = 60 * 1000
+const MERGE_B = 'gh pr merge 109 -R Iturup1606/agent-rules --squash'
+type Caller = { tool: { call: (i: { tool: 'PowerShell'; command: string }) => Promise<unknown> } }
+const call = ($: Caller, command: string) => $.tool.call({ tool: 'PowerShell', command })
+
+// Отказы по двум PR с разными кодами. Math.random в песочнице только для чтения, поэтому при редком совпадении двух
+// случайных кодов берётся следующая сессия (состояние у каждой своё).
+async function distinct($: Caller, on: On): Promise<{ a: string; b: string }> {
+  let sid = 0
+  on('session.id', () => ({ value: `S${sid}` }))
+  for (; sid < 20; sid++) {
+    const a = codeOf(await call($, MERGE)), b = codeOf(await call($, MERGE_B))
+    if (a !== b) return { a, b }
+  }
+  throw new Error('20 пар кодов подряд совпали')
+}
+
+describe('код один на PR, срок 30 минут', () => {
+  test('сценарий владельца: агент просит, одна строка, мердж выполнен; без строки не проходит', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const code = codeOf(await call($, MERGE))
+    await call($, MERGE)                                       // агент повторяет без строки владельца: всё ещё нет
+    expect(ran.n).toBe(0)
+    await say($, `вливай ${code} 108`)
+    await call($, MERGE)
+    expect(ran.n).toBe(1)
+  })
+  test('повтор команды не меняет код: строка с первым кодом принимается', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const first = codeOf(await call($, MERGE))
+    for (let i = 0; i < 4; i++) expect(codeOf(await call($, MERGE))).toBe(first)
+    await say($, `вливай ${first} 108`)
+    await call($, MERGE)
+    expect(ran.n).toBe(1)
+  })
+  test('ответ через 25 минут принимается (раньше было 10)', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    const clock = world(on, ran, asked)
+    const code = codeOf(await call($, MERGE))
+    await clock.advance(25 * MIN)
+    await say($, `вливай ${code} 108`)
+    await call($, MERGE)
+    expect(ran.n).toBe(1)
+  })
+  test('через 31 минуту без повторов код просрочен: строка не принимается', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    const clock = world(on, ran, asked)
+    const code = codeOf(await call($, MERGE))
+    await clock.advance(31 * MIN)
+    await say($, `вливай ${code} 108`)
+    await call($, MERGE)
+    expect(ran.n).toBe(0)
+  })
+  test('повтор команды продлевает срок: отказ на 25-й минуте, строка на 50-й принимается', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    const clock = world(on, ran, asked)
+    const code = codeOf(await call($, MERGE))
+    await clock.advance(25 * MIN)
+    expect(codeOf(await call($, MERGE))).toBe(code)
+    await clock.advance(25 * MIN)
+    await say($, `вливай ${code} 108`)
+    await call($, MERGE)
+    expect(ran.n).toBe(1)
+  })
+  test('после строки мердж должен пройти в течение 30 минут, иначе снова отказ с новым запросом', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    const clock = world(on, ran, asked)
+    const code = codeOf(await call($, MERGE))
+    await say($, `вливай ${code} 108`)
+    await clock.advance(25 * MIN)
+    await call($, MERGE)
+    expect(ran.n).toBe(1)
+    const code2 = codeOf(await call($, MERGE))                // подтверждение одноразовое, это уже новый запрос
+    await say($, `вливай ${code2} 108`)
+    await clock.advance(31 * MIN)
+    await call($, MERGE)
+    expect(ran.n).toBe(1)
+  })
+  test('отказ по другому PR не стирает ожидание первого', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const { a, b } = await distinct($, on)                      // отказ по 109 раньше затирал ожидание 108
+    await say($, `вливай ${a} 108`)
+    await call($, MERGE)
+    expect(ran.n).toBe(1)
+    await call($, MERGE_B)
+    expect(ran.n).toBe(1)                                       // 109 без своей строки не прошёл
+    await say($, `вливай ${b} 109`)
+    await call($, MERGE_B)
+    expect(ran.n).toBe(2)
+  })
+  test('код одного PR не подходит другому', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const { a } = await distinct($, on)
+    await say($, `вливай ${a} 109`)                             // код 108 на PR 109
+    await call($, MERGE_B)
+    expect(ran.n).toBe(0)
+  })
+  test('два PR подтверждены одним сообщением: оба проходят', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const { a, b } = await distinct($, on)
+    await say($, `вливай ${a} 108\nвливай ${b} 109`)
+    await call($, MERGE)
+    await call($, MERGE_B)
+    expect(ran.n).toBe(2)
+  })
+  test('защита та же: строка от мода и от фоновой задачи не принимается и через 20 минут', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    const clock = world(on, ran, asked)
+    const code = codeOf(await call($, MERGE))
+    await clock.advance(20 * MIN)
+    await say($, `вливай ${code} 108`, { kind: 'plugin', name: 'other-mod', asUser: true })
+    await say($, `вливай ${code} 108`, { kind: 'task-notification' })
+    await call($, MERGE)
+    expect(ran.n).toBe(0)
   })
 })

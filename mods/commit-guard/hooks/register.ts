@@ -98,17 +98,30 @@ async function checkPrivate($: EngineInterface, f: Found): Promise<Verdict> {
 }
 
 // Подтверждение мерджа в чате (2026-10-19): в VS Code вопрос $.ui.ask delete-guard трижды вернул «Удалить», хотя
-// владелец собирался нажать «Отмена». Кнопкам больше не верим. Отказ показывает одноразовый код из 4 цифр, новый
-// на каждую попытку, и строку «вливай <код> <номер PR>». Засчитывается только строка из сообщения человека
-// (origin.kind из HUMAN_ORIGINS) с кодом последнего отказа; подтверждение пропускает один мердж и живёт
-// CONFIRM_TTL_MS. Всё пишется в D:\claude-mods\_logs\commit-guard.log.
+// владелец собирался нажать «Отмена». Кнопкам больше не верим. Отказ показывает код из 4 цифр и строку
+// «вливай <код> <номер PR>». 0.3.0 (2026-10-23): код выдаётся один раз на PR и не меняется, сколько бы раз агент ни
+// повторял команду; он действует PENDING_TTL_MS после последнего отказа по этому PR, пока владелец не ответит;
+// отказ по другому PR его не стирает (раньше ожидание было одной ячейкой на сессию и жило 10 минут, из-за чего у
+// delete-guard 2026-10-23 пропали коды 3606, 7495, 1619). Засчитывается только строка из сообщения человека
+// (origin.kind из HUMAN_ORIGINS) с кодом именно этого PR; подтверждение пропускает один мердж этого PR и живёт
+// CONFIRM_TTL_MS. Время из $.clock.now() (в тестах его двигает mock.clock).
+// Всё пишется в D:\claude-mods\_logs\commit-guard.log.
 const MOD = 'commit-guard'
-const CONFIRM_TTL_MS = 10 * 60 * 1000
+const CONFIRM_TTL_MS = 30 * 60 * 1000          // подтверждённый PR ждёт своей команды
+const PENDING_TTL_MS = 30 * 60 * 1000          // код отказа действует после последнего отказа по PR
 const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
 const CONFIRM_LINE = /^\s*вливай\s+(\d{4})\s+#?(\d+)\s*$/gimu
 const GH_VALUE_FLAGS = new Set(['-R', '--repo', '-t', '--subject', '-b', '--body', '-F', '--body-file', '-A', '--author-email', '--match-head-commit'])
 
-type Pending = { code: string; pr: string; at: number }
+type PendingItem = { code: string; at: number }
+type Pending = { items: Record<string, PendingItem>; at: number }       // PR -> код и время последнего отказа; at: для чистки store
+type Confirmed = { items: Record<string, number>; at: number }          // PR -> время подтверждения
+
+// Время: $.clock.now() (в тестах подменяется mock.clock), без него системное.
+async function nowMs($: EngineInterface): Promise<number> {
+  try { const t = await $.clock.now(); if (typeof t === 'number') return t } catch { /* часов нет */ }
+  return Date.now()
+}
 
 function newCode(): string {
   return String(Math.floor(Math.random() * 10000)).padStart(4, '0')
@@ -139,17 +152,52 @@ async function sput($: EngineInterface, name: string, value: unknown): Promise<v
   const key = await sessionKey($, name)
   if (value === null) await $.store.delete(key)
   else await $.store.set(key, value)
-  const now = Date.now()
+  const now = await nowMs($)
+  const ttl = Math.max(CONFIRM_TTL_MS, PENDING_TTL_MS)
   for (const k of await $.store.keys()) {
     if (k === key || !/^(pending|confirmed)(:|$)/.test(k)) continue
     const v = await $.store.get(k) as { at?: unknown } | null | undefined
-    if (!v || typeof v !== 'object' || !k.includes(':') || typeof v.at !== 'number' || !(now - v.at < CONFIRM_TTL_MS)) await $.store.delete(k)
+    if (!v || typeof v !== 'object' || !k.includes(':') || typeof v.at !== 'number' || !(now - v.at < ttl)) await $.store.delete(k)
   }
 }
 
-async function readStore<T>($: EngineInterface, key: string): Promise<T | null> {
-  const v = await $.store.get(await sessionKey($, key)) as (T & { at: number }) | null | undefined
-  return v && typeof v === 'object' && Date.now() - v.at < CONFIRM_TTL_MS ? { ...v } : null
+// Ожидающие PR своей сессии: номер -> код и время последнего отказа. Просроченные отбрасываются.
+// Запись версии 0.2.x ({code, pr, at}) читается как есть, чтобы обновление не потеряло живой отказ.
+async function pendingItems($: EngineInterface): Promise<Record<string, PendingItem>> {
+  const v = await $.store.get(await sessionKey($, 'pending')) as { items?: Record<string, PendingItem>; code?: unknown; pr?: unknown; at?: unknown } | null | undefined
+  const now = await nowMs($)
+  const live = (at: unknown): at is number => typeof at === 'number' && now - at < PENDING_TTL_MS
+  const out: Record<string, PendingItem> = Object.create(null)
+  if (v && typeof v === 'object') {
+    if (v.items && typeof v.items === 'object') {
+      for (const [k, it] of Object.entries(v.items)) if (it && typeof it.code === 'string' && live(it.at)) out[k] = { code: it.code, at: it.at }
+    } else if (typeof v.code === 'string' && typeof v.pr === 'string' && live(v.at)) out[v.pr] = { code: v.code, at: v.at }
+  }
+  return out
+}
+
+async function savePending($: EngineInterface, items: Record<string, PendingItem>): Promise<void> {
+  const ats = Object.values(items).map(i => i.at)
+  await sput($, 'pending', ats.length ? { items: { ...items }, at: Math.max(...ats) } satisfies Pending : null)
+}
+
+// Подтверждённые PR своей сессии: номер -> время подтверждения (запись 0.2.x {pr, at} читается как есть).
+async function confirmedItems($: EngineInterface): Promise<Record<string, number>> {
+  const v = await $.store.get(await sessionKey($, 'confirmed')) as { items?: Record<string, number>; pr?: unknown; at?: unknown } | null | undefined
+  const now = await nowMs($)
+  const live = (at: unknown): at is number => typeof at === 'number' && now - at < CONFIRM_TTL_MS
+  const out: Record<string, number> = Object.create(null)
+  if (v && typeof v === 'object') {
+    if (v.items && typeof v.items === 'object') {
+      for (const [k, at] of Object.entries(v.items)) if (live(at)) out[k] = at
+    } else if (typeof v.pr === 'string' && live(v.at)) out[v.pr] = v.at
+  }
+  return out
+}
+
+async function saveConfirmed($: EngineInterface, items: Record<string, number>): Promise<void> {
+  const ats = Object.values(items)
+  await sput($, 'confirmed', ats.length ? { items: { ...items }, at: Math.max(...ats) } satisfies Confirmed : null)
 }
 
 async function guardLog($: EngineInterface, line: string) {
@@ -168,32 +216,45 @@ async function checkMerge($: EngineInterface, f: Found, command: string): Promis
     await guardLog($, `merge: отказ, в команде нет номера PR; ${what}`)
     return { ok: false, reason: 'в команде нет номера PR: напиши gh pr merge <номер>, тогда спрошу подтверждение' }
   }
-  const ok = await readStore<{ pr: string; at: number }>($, 'confirmed')
-  if (ok && ok.pr === pr) {
-    await sput($, 'confirmed', null)                              // одноразово: следующий мердж снова спросит
+  const ok = await confirmedItems($)
+  if (ok[pr] !== undefined) {
+    delete ok[pr]                                                 // одноразово: следующий мердж снова спросит
+    await saveConfirmed($, ok)
     await guardLog($, `merge: PR #${pr} подтверждён в чате, пропускаю; ${what}`)
     return { ok: true, note: `мердж PR #${pr} подтверждён в чате` }
   }
-  const code = newCode()
-  await sput($, 'pending', { code, pr, at: Date.now() } satisfies Pending)
-  await guardLog($, `merge: отказ, код ${code}, PR #${pr}; ${what}`)
-  return { ok: false, reason: `мердж только после подтверждения в чате, кнопкам не верю. Код ${code}. Чтобы влить PR #${pr}, владелец сам пишет в чат строку (код действует только для этого отказа):\nвливай ${code} ${pr}` }
+  // Код PR выдаётся один раз: повтор команды и отказ по другим PR его не меняют и не стирают; срок от последнего отказа.
+  const items = await pendingItems($)
+  const fresh = !items[pr]
+  const code = items[pr]?.code ?? newCode()
+  items[pr] = { code, at: await nowMs($) }
+  await savePending($, items)
+  await guardLog($, `merge: отказ, код ${code}${fresh ? '' : ' (прежний)'}, PR #${pr}; ${what}`)
+  return { ok: false, reason: `мердж только после подтверждения в чате, кнопкам не верю. Код ${code}. Чтобы влить PR #${pr}, владелец сам пишет в чат строку (код один на PR, при повторе команды не меняется, действует ${PENDING_TTL_MS / 60000} минут после последнего отказа; отвечать можно в любой момент этого срока):\nвливай ${code} ${pr}` }
 }
 
-// Строка «вливай <код> <номер>» из сообщения: с кодом последнего отказа и от человека — PR подтверждён.
+// Строка «вливай <код> <номер>» из сообщения: от человека и с кодом именно этого PR — PR подтверждён.
 async function acceptLines($: EngineInterface, text: string, kind: string): Promise<void> {
   const lines = [...text.matchAll(CONFIRM_LINE)]
   if (!lines.length) return
   const human = HUMAN_ORIGINS.has(kind)
-  const p = await readStore<Pending>($, 'pending')
+  const items = await pendingItems($)
+  const ok = await confirmedItems($)
+  const now = await nowMs($)
   const notes: string[] = []
+  let took = 0
   for (const m of lines) {
-    const why = !human ? 'не человек' : !p ? 'нет ожидающего отказа' : m[1] !== p.code ? `код ${m[1]} не тот` : m[2] !== p.pr ? `в отказе PR #${p.pr}, а не #${m[2]}` : ''
-    if (why || !p) { notes.push(`не принято ${m[1]} #${m[2]} (${why})`); continue }
-    await sput($, 'confirmed', { pr: p.pr, at: Date.now() })
-    await sput($, 'pending', null)
-    notes.push(`принято: PR #${p.pr}`)
-    break
+    const it = items[m[2]]
+    const why = !human ? 'не человек' : !it ? `отказа по PR #${m[2]} нет (не запрашивался или прошло больше ${PENDING_TTL_MS / 60000} минут)` : m[1] !== it.code ? `код ${m[1]} не тот` : ''
+    if (why) { notes.push(`не принято ${m[1]} #${m[2]} (${why})`); continue }
+    ok[m[2]] = now
+    delete items[m[2]]
+    took++
+    notes.push(`принято: PR #${m[2]}`)
+  }
+  if (took) {
+    await saveConfirmed($, ok)
+    await savePending($, items)
   }
   await guardLog($, `чат (origin ${kind}): ${notes.join('; ')}`.slice(0, 600))
 }
