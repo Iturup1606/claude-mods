@@ -98,20 +98,34 @@ async function appendJournal($: EngineInterface, row: string): Promise<string> {
 }
 
 // Подтверждение в чате (2026-10-19): в VS Code вопрос $.ui.ask delete-guard трижды вернул «Удалить», хотя владелец
-// собирался нажать «Отмена». Кнопкам больше не верим. /merged показывает, что удалится, одноразовый код из 4 цифр
-// (новый на каждый запуск) и строку «удаляй ветку <код> <имя>» («… и на сервере» — ещё и ветку на origin).
-// Засчитывается только строка из сообщения человека (origin.kind из HUMAN_ORIGINS) с кодом последнего запуска;
-// тогда мод сам ставит /merged <номер> в очередь, и тот удаляет, проверив всё заново. Подтверждение одноразовое
-// и живёт CONFIRM_TTL_MS. Всё пишется в D:\claude-mods\_logs\merged-cleanup.log.
+// собирался нажать «Отмена». Кнопкам больше не верим. /merged показывает, что удалится, код из 4 цифр
+// и строку «удаляй ветку <код> <имя>» («… и на сервере» — ещё и ветку на origin).
+// 0.4.0 (2026-10-23): код выдаётся один раз на PR и не меняется, сколько бы раз ни запускали /merged по нему;
+// он действует PENDING_TTL_MS после последнего запуска по этому PR, пока владелец не ответил; /merged по другому PR
+// его не стирает (раньше ожидание было одной ячейкой на сессию и жило 10 минут, из-за чего у delete-guard 2026-10-23
+// пропали коды 3606, 7495, 1619).
+// Засчитывается только строка из сообщения человека (origin.kind из HUMAN_ORIGINS) с кодом именно этого PR (PR
+// находится по имени ветки в строке); тогда мод сам ставит /merged <номер> в очередь, и тот удаляет, проверив всё
+// заново. Подтверждение одноразовое и живёт CONFIRM_TTL_MS. Время из $.clock.now() (в тестах его двигает mock.clock).
+// Всё пишется в D:\claude-mods\_logs\merged-cleanup.log.
 const MOD = 'merged-cleanup'
-const CONFIRM_TTL_MS = 10 * 60 * 1000
+const CONFIRM_TTL_MS = 30 * 60 * 1000          // подтверждённый PR ждёт своего /merged
+const PENDING_TTL_MS = 30 * 60 * 1000          // код действует после последнего запуска /merged по PR
 const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
 const CONFIRM_LINE = /^\s*удаляй\s+ветку\s+(\d{4})\s+(\S+?)(\s+и\s+на\s+сервере)?\s*$/gimu
 
-type Pending = { code: string; pr: string; branch: string; remote: boolean; at: number }
-type Confirmed = { pr: string; branch: string; remote: boolean; at: number }
+type PendingItem = { code: string; branch: string; remote: boolean; at: number }
+type Pending = { items: Record<string, PendingItem>; at: number }                            // PR -> ожидание; at: для чистки store
+type ConfirmedItem = { branch: string; remote: boolean; at: number }
+type Confirmed = { items: Record<string, ConfirmedItem>; at: number }                        // PR -> подтверждение
 
 const norm = (s: string) => s.trim().replace(/^['"«]+|['"»]+$/g, '').toLowerCase()
+
+// Время: $.clock.now() (в тестах подменяется mock.clock), без него системное.
+async function nowMs($: EngineInterface): Promise<number> {
+  try { const t = await $.clock.now(); if (typeof t === 'number') return t } catch { /* часов нет */ }
+  return Date.now()
+}
 
 function newCode(): string {
   return String(Math.floor(Math.random() * 10000)).padStart(4, '0')
@@ -130,17 +144,56 @@ async function sput($: EngineInterface, name: string, value: unknown): Promise<v
   const key = await sessionKey($, name)
   if (value === null) await $.store.delete(key)
   else await $.store.set(key, value)
-  const now = Date.now()
+  const now = await nowMs($)
+  const ttl = Math.max(CONFIRM_TTL_MS, PENDING_TTL_MS)
   for (const k of await $.store.keys()) {
     if (k === key || !/^(pending|confirmed)(:|$)/.test(k)) continue
     const v = await $.store.get(k) as { at?: unknown } | null | undefined
-    if (!v || typeof v !== 'object' || !k.includes(':') || typeof v.at !== 'number' || !(now - v.at < CONFIRM_TTL_MS)) await $.store.delete(k)
+    if (!v || typeof v !== 'object' || !k.includes(':') || typeof v.at !== 'number' || !(now - v.at < ttl)) await $.store.delete(k)
   }
 }
 
-async function readStore<T extends { at: number }>($: EngineInterface, key: string): Promise<T | null> {
-  const v = await $.store.get(await sessionKey($, key)) as T | null | undefined
-  return v && typeof v === 'object' && Date.now() - v.at < CONFIRM_TTL_MS ? { ...v } : null
+// Ожидающие PR своей сессии: номер -> код, ветка, «и на сервере», время последнего запуска. Просроченные отбрасываются.
+// Запись версии 0.3.x ({code, pr, branch, remote, at}) читается как есть, чтобы обновление не потеряло живой запуск.
+async function pendingItems($: EngineInterface): Promise<Record<string, PendingItem>> {
+  const v = await $.store.get(await sessionKey($, 'pending')) as { items?: Record<string, PendingItem>; code?: unknown; pr?: unknown; branch?: unknown; remote?: unknown; at?: unknown } | null | undefined
+  const now = await nowMs($)
+  const live = (at: unknown): at is number => typeof at === 'number' && now - at < PENDING_TTL_MS
+  const out: Record<string, PendingItem> = Object.create(null)
+  if (v && typeof v === 'object') {
+    if (v.items && typeof v.items === 'object') {
+      for (const [k, it] of Object.entries(v.items)) if (it && typeof it.code === 'string' && typeof it.branch === 'string' && live(it.at)) out[k] = { code: it.code, branch: it.branch, remote: Boolean(it.remote), at: it.at }
+    } else if (typeof v.code === 'string' && typeof v.pr === 'string' && typeof v.branch === 'string' && live(v.at)) {
+      out[v.pr] = { code: v.code, branch: v.branch, remote: Boolean(v.remote), at: v.at }
+    }
+  }
+  return out
+}
+
+async function savePending($: EngineInterface, items: Record<string, PendingItem>): Promise<void> {
+  const ats = Object.values(items).map(i => i.at)
+  await sput($, 'pending', ats.length ? { items: { ...items }, at: Math.max(...ats) } satisfies Pending : null)
+}
+
+// Подтверждённые PR своей сессии (запись 0.3.x {pr, branch, remote, at} читается как есть).
+async function confirmedItems($: EngineInterface): Promise<Record<string, ConfirmedItem>> {
+  const v = await $.store.get(await sessionKey($, 'confirmed')) as { items?: Record<string, ConfirmedItem>; pr?: unknown; branch?: unknown; remote?: unknown; at?: unknown } | null | undefined
+  const now = await nowMs($)
+  const live = (at: unknown): at is number => typeof at === 'number' && now - at < CONFIRM_TTL_MS
+  const out: Record<string, ConfirmedItem> = Object.create(null)
+  if (v && typeof v === 'object') {
+    if (v.items && typeof v.items === 'object') {
+      for (const [k, it] of Object.entries(v.items)) if (it && typeof it.branch === 'string' && live(it.at)) out[k] = { branch: it.branch, remote: Boolean(it.remote), at: it.at }
+    } else if (typeof v.pr === 'string' && typeof v.branch === 'string' && live(v.at)) {
+      out[v.pr] = { branch: v.branch, remote: Boolean(v.remote), at: v.at }
+    }
+  }
+  return out
+}
+
+async function saveConfirmed($: EngineInterface, items: Record<string, ConfirmedItem>): Promise<void> {
+  const ats = Object.values(items).map(i => i.at)
+  await sput($, 'confirmed', ats.length ? { items: { ...items }, at: Math.max(...ats) } satisfies Confirmed : null)
 }
 
 async function guardLog($: EngineInterface, line: string) {
@@ -212,18 +265,24 @@ async function cleanup($: EngineInterface, args: string): Promise<string> {
   if (remoteHas) what.push(`- ветка ${branch} на сервере origin (по желанию)`)
   if (!what.length) return [...lines, 'Удалять нечего: ни worktree, ни ветки уже нет.'].join('\n')
 
-  const ok = await readStore<Confirmed>($, 'confirmed')
-  if (!ok || ok.pr !== num || ok.branch !== norm(branch)) {
-    const code = newCode()
-    await sput($, 'pending', { code, pr: num, branch: norm(branch), remote: remoteHas, at: Date.now() } satisfies Pending)
-    await guardLog($, `/merged ${num}: код ${code}, ждёт подтверждения в чате`)
+  const oks = await confirmedItems($)
+  const ok = oks[num]
+  if (!ok || ok.branch !== norm(branch)) {
+    // Код PR выдаётся один раз: повторный /merged и запуск по другим PR его не меняют и не стирают; срок от последнего запуска.
+    const items = await pendingItems($)
+    const prev = items[num]
+    const code = prev?.code ?? newCode()
+    items[num] = { code, branch: norm(branch), remote: remoteHas, at: await nowMs($) }
+    await savePending($, items)
+    await guardLog($, `/merged ${num}: код ${code}${prev ? ' (прежний)' : ''}, ждёт подтверждения в чате`)
     return [...lines, 'Будет удалено:', ...what,
       `Ничего не удалял: удаление только после подтверждения в чате, кнопкам не верю. Код ${code}.`,
-      'Чтобы удалить, владелец сам пишет в чат одну строку (код действует только для этого запуска):',
+      `Чтобы удалить, владелец сам пишет в чат одну строку (код один на PR, при повторе /merged не меняется, действует ${PENDING_TTL_MS / 60000} минут после последнего запуска; отвечать можно в любой момент этого срока):`,
       `удаляй ветку ${code} ${branch}`,
       ...(remoteHas ? [`удаляй ветку ${code} ${branch} и на сервере`, '(вторая строка удаляет ещё и ветку на сервере origin)'] : [])].join('\n')
   }
-  await sput($, 'confirmed', null)                                  // одноразово: следующий /merged снова спросит
+  delete oks[num]                                                   // одноразово: следующий /merged снова спросит
+  await saveConfirmed($, oks)
   const withRemote = ok.remote && remoteHas
   await guardLog($, `/merged ${num}: подтверждено в чате${withRemote ? ' (и на сервере)' : ''}, удаляю`)
 
@@ -263,33 +322,47 @@ export const register: Register = on => {
   // Строка «удаляй ветку <код> <имя>» из сообщения человека: подтверждает и ставит /merged <номер> в очередь
   // (после возврата хука: внутри хука, которого ждёт ход, $.command.run отклоняется). Сообщение не меняет.
   on('prompt.submit', async ($, e, next) => {
-    const pr = await acceptLines($, e.text, e.origin?.kind ?? 'нет')
-    if (!pr) return next(e)
+    const prs = await acceptLines($, e.text, e.origin?.kind ?? 'нет')
+    if (!prs.length) return next(e)
     try {
-      $.clock.after(0, () => { void $.command.run({ command: 'merged', args: pr }).catch(err => guardLog($, `/merged ${pr}: не запустился (${String(err).slice(0, 160)})`)) })
+      $.clock.after(0, () => {
+        void (async () => {                                          // несколько PR из одного сообщения: по очереди
+          for (const pr of prs) await $.command.run({ command: 'merged', args: pr }).catch(err => guardLog($, `/merged ${pr}: не запустился (${String(err).slice(0, 160)})`))
+        })()
+      })
     } catch (err) {
-      await guardLog($, `/merged ${pr}: таймер не поставлен (${String(err).slice(0, 160)})`)
+      await guardLog($, `/merged ${prs.join(', ')}: таймер не поставлен (${String(err).slice(0, 160)})`)
     }
-    return next({ ...e, context: [...(e.context ?? []), `merged-cleanup: подтверждение принято, /merged ${pr} запущен заново и удалит то, что показал.`] })
+    return next({ ...e, context: [...(e.context ?? []), `merged-cleanup: подтверждение принято, ${prs.map(p => `/merged ${p}`).join(', ')} запущен заново и удалит то, что показал.`] })
   }).catch(($, e, next) => next(e))
 }
 
-// Строки подтверждения из сообщения; номер PR, если подтверждение принято, иначе null.
-async function acceptLines($: EngineInterface, text: string, kind: string): Promise<string | null> {
+// Строки подтверждения из сообщения; номера принятых PR (пусто, если ничего не принято).
+// PR находится по ветке из строки среди ожидающих; код должен быть именно этого PR.
+async function acceptLines($: EngineInterface, text: string, kind: string): Promise<string[]> {
   const lines = [...text.matchAll(CONFIRM_LINE)]
-  if (!lines.length) return null
+  if (!lines.length) return []
   const human = HUMAN_ORIGINS.has(kind)
-  const p = await readStore<Pending>($, 'pending')
-  const notes: string[] = []
+  const items = await pendingItems($)
+  const oks = await confirmedItems($)
+  const now = await nowMs($)
+  const notes: string[] = [], accepted: string[] = []
   for (const m of lines) {
-    const why = !human ? 'не человек' : !p ? 'нет ожидающего запуска' : m[1] !== p.code ? `код ${m[1]} не тот` : norm(m[2]) !== p.branch ? `в запуске ветка ${p.branch}` : ''
-    if (why || !p) { notes.push(`не принято ${m[1]} ${m[2]} (${why})`); continue }
-    const remote = Boolean(m[3]) && p.remote
-    await sput($, 'confirmed', { pr: p.pr, branch: p.branch, remote, at: Date.now() } satisfies Confirmed)
-    await sput($, 'pending', null)
-    await guardLog($, `чат (origin ${kind}): принято, PR #${p.pr}, ветка ${p.branch}${remote ? ' и на сервере' : ''}`)
-    return p.pr
+    const branch = norm(m[2])
+    const pr = Object.keys(items).find(k => items[k].branch === branch)
+    const it = pr === undefined ? undefined : items[pr]
+    const why = !human ? 'не человек' : !it ? `запуска /merged по ветке ${m[2]} нет (не запрашивался или прошло больше ${PENDING_TTL_MS / 60000} минут)` : m[1] !== it.code ? `код ${m[1]} не тот` : ''
+    if (why || !it || pr === undefined) { notes.push(`не принято ${m[1]} ${m[2]} (${why})`); continue }
+    const remote = Boolean(m[3]) && it.remote
+    oks[pr] = { branch: it.branch, remote, at: now }
+    delete items[pr]
+    accepted.push(pr)
+    await guardLog($, `чат (origin ${kind}): принято, PR #${pr}, ветка ${it.branch}${remote ? ' и на сервере' : ''}`)
   }
-  await guardLog($, `чат (origin ${kind}): ${notes.join('; ')}`.slice(0, 600))
-  return null
+  if (accepted.length) {
+    await saveConfirmed($, oks)
+    await savePending($, items)
+  }
+  if (notes.length) await guardLog($, `чат (origin ${kind}): ${notes.join('; ')}`.slice(0, 600))
+  return accepted
 }

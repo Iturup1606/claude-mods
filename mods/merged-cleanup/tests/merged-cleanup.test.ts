@@ -5,16 +5,19 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 const PR = JSON.stringify({ state: 'MERGED', headRefName: 'feature-merged', baseRefName: 'main', mergedAt: '2026-10-13T08:00:00Z', title: 'Фича A', mergeCommit: { oid: '52e7396abcdef' } })
+// Второй PR (13): ветка feature-two ведёт себя в симуляции как feature-merged, но без своего worktree.
+const PR2 = JSON.stringify({ state: 'MERGED', headRefName: 'feature-two', baseRefName: 'main', mergedAt: '2026-10-13T09:00:00Z', title: 'Фича B', mergeCommit: { oid: '63f8407abcdef' } })
 const WT = 'worktree D:/t/repo\nHEAD 111\nbranch refs/heads/main\n\nworktree D:/t/wt\nHEAD e745690aaa\nbranch refs/heads/feature-merged\n'
 const AGENT_RULES = 'https://github.com/Iturup1606/agent-rules.git'
 
 type World = { remote: string; mirror: boolean }
 
 function answerFor(argv: readonly string[], w: World): { exitCode: number; stdout: string; stderr: string } {
-  const a = argv.join(' ')
+  const a = argv.join(' ').replace(/feature-two/g, 'feature-merged')
   const ok = (stdout = '') => ({ exitCode: 0, stdout, stderr: '' })
   if (a === 'git rev-parse --show-toplevel') return ok('D:/t/repo\n')
   if (a.startsWith('gh pr view 12')) return ok(PR)
+  if (a.startsWith('gh pr view 13')) return ok(PR2)
   if (a.includes('remote get-url origin')) return ok(w.remote + '\n')
   if (a.includes('ls-tree --name-only HEAD scripts/mirror-skills.ps1')) return ok(w.mirror ? 'scripts/mirror-skills.ps1\n' : '')
   if (a.includes('rev-parse --abbrev-ref HEAD')) return ok('main\n')
@@ -38,13 +41,14 @@ function answerFor(argv: readonly string[], w: World): { exitCode: number; stdou
 function world(on: On, calls: string[], asks: string[], w: World) {
   mock.env(on, {})
   mock.store(on)
-  mock.clock(on)
+  const clock = mock.clock(on)
   on('process.run', (_$, e) => { calls.push(e.argv.join(' ')); return { value: answerFor(e.argv, w) } })
   on('tool.call', { tool: 'AskUserQuestion' }, (_$, e) => {
     asks.push(e.questions[0].question)
     return { result: { questions: e.questions, answers: { [e.questions[0].question]: 'Удалить' } } }
   })
   on('prompt.submit', (_$, e) => ({ text: e.text }))
+  return clock
 }
 
 type Origin = { kind: 'composer' } | { kind: 'task-notification' } | { kind: 'plugin'; name: string; asUser?: true }
@@ -52,7 +56,8 @@ type Eng = {
   command: { run: (i: { command: string; args?: string }) => Promise<{ text?: string } | undefined> }
   prompt: { submit: (i: { text: string; wait: boolean; origin: Origin }) => Promise<unknown> }
 }
-const merged = async ($: Eng) => (await $.command.run({ command: 'merged', args: '12' }))?.text ?? ''
+const mergedPr = async ($: Eng, pr: string) => (await $.command.run({ command: 'merged', args: pr }))?.text ?? ''
+const merged = async ($: Eng) => mergedPr($, '12')
 const say = ($: Eng, text: string, origin: Origin = { kind: 'composer' }) => $.prompt.submit({ text, wait: false, origin })
 const codeOf = (text: string) => /Код (\d{4})/.exec(text)?.[1] ?? ''
 const deletes = (calls: string[]) => calls.filter(c => /worktree remove|branch -D|push origin --delete/.test(c))
@@ -142,15 +147,17 @@ describe('подтверждение в чате', () => {
     await merged($)
     expect(deletes(calls)).toEqual([])
   })
-  test('старый код (из прошлого запуска): ничего не удаляется', async ($, on) => {
+  test('неверный код при верной ветке: ничего не удаляется, верный код после него работает', async ($, on) => {
     const calls: string[] = []
     world(on, calls, [], { remote: AGENT_RULES, mirror: true })
-    const old = codeOf(await merged($))
-    let fresh = old
-    while (fresh === old) fresh = codeOf(await merged($))
-    await say($, `удаляй ветку ${old} feature-merged`)
+    const code = codeOf(await merged($))
+    const wrong = code === '1234' ? '4321' : '1234'
+    await say($, `удаляй ветку ${wrong} feature-merged`)
     await merged($)
     expect(deletes(calls)).toEqual([])
+    await say($, `удаляй ветку ${code} feature-merged`)
+    await merged($)
+    expect(deletes(calls).length).toBeGreaterThan(0)
   })
   test('верный код, но другая ветка: ничего не удаляется', async ($, on) => {
     const calls: string[] = []
@@ -181,5 +188,125 @@ describe('подтверждение в чате', () => {
     await say($, `удаляй ветку ${code} feature-merged`)
     expect(codeOf(await merged($))).toMatch(/^\d{4}$/)
     expect(deletes(calls).length).toBe(2)
+  })
+})
+
+// 0.4.0: код один на PR и живёт 30 минут после последнего запуска (причина: delete-guard.log 2026-10-23, там то же
+// самое сломало подтверждение удаления: ответ через 10-15 минут, повтор команды и отказ по другому делу).
+const MIN = 60 * 1000
+const LOCAL = { remote: 'D:\\claude-mods\\_test\\merged-remote.git', mirror: false }   // без журнала agent-rules
+const has = (calls: string[], what: string) => calls.some(c => c.includes(what))
+
+// Запуски по PR 12 и 13 с разными кодами. Math.random в песочнице только для чтения, поэтому при редком совпадении
+// двух случайных кодов берётся следующая сессия (состояние у каждой своё).
+async function distinct($: Eng, on: On): Promise<{ a: string; b: string }> {
+  let sid = 0
+  on('session.id', () => ({ value: `S${sid}` }))
+  for (; sid < 20; sid++) {
+    const a = codeOf(await mergedPr($, '12')), b = codeOf(await mergedPr($, '13'))
+    if (a !== b) return { a, b }
+  }
+  throw new Error('20 пар кодов подряд совпали')
+}
+
+describe('код один на PR, срок 30 минут', () => {
+  test('сценарий владельца: просьба, повтор, одна строка, ветка удалена; без строки не удаляется', async ($, on) => {
+    const calls: string[] = []
+    world(on, calls, [], LOCAL)
+    const code = codeOf(await merged($))
+    await merged($)                                               // агент повторяет без строки владельца: всё ещё нет
+    expect(deletes(calls)).toEqual([])
+    await say($, `удаляй ветку ${code} feature-merged`)
+    await merged($)
+    expect(has(calls, 'branch -D feature-merged')).toBe(true)
+  })
+  test('повтор /merged не меняет код: строка с первым кодом принимается', async ($, on) => {
+    const calls: string[] = []
+    world(on, calls, [], LOCAL)
+    const first = codeOf(await merged($))
+    for (let i = 0; i < 4; i++) expect(codeOf(await merged($))).toBe(first)
+    await say($, `удаляй ветку ${first} feature-merged`)
+    await merged($)
+    expect(has(calls, 'branch -D feature-merged')).toBe(true)
+  })
+  test('ответ через 25 минут принимается (раньше было 10)', async ($, on) => {
+    const calls: string[] = []
+    const clock = world(on, calls, [], LOCAL)
+    const code = codeOf(await merged($))
+    await clock.advance(25 * MIN)
+    await say($, `удаляй ветку ${code} feature-merged`)
+    await merged($)
+    expect(has(calls, 'branch -D feature-merged')).toBe(true)
+  })
+  test('через 31 минуту без повторов код просрочен: строка не принимается', async ($, on) => {
+    const calls: string[] = []
+    const clock = world(on, calls, [], LOCAL)
+    const code = codeOf(await merged($))
+    await clock.advance(31 * MIN)
+    await say($, `удаляй ветку ${code} feature-merged`)
+    await merged($)
+    expect(deletes(calls)).toEqual([])
+  })
+  test('повтор /merged продлевает срок: запуск на 25-й минуте, строка на 50-й принимается', async ($, on) => {
+    const calls: string[] = []
+    const clock = world(on, calls, [], LOCAL)
+    const code = codeOf(await merged($))
+    await clock.advance(25 * MIN)
+    expect(codeOf(await merged($))).toBe(code)
+    await clock.advance(25 * MIN)
+    await say($, `удаляй ветку ${code} feature-merged`)
+    await merged($)
+    expect(has(calls, 'branch -D feature-merged')).toBe(true)
+  })
+  test('после строки /merged должен пройти в течение 30 минут, иначе снова просит подтверждение', async ($, on) => {
+    const calls: string[] = []
+    const clock = world(on, calls, [], LOCAL)
+    const code = codeOf(await merged($))
+    await say($, `удаляй ветку ${code} feature-merged`)
+    await clock.advance(31 * MIN)
+    const text = await merged($)
+    expect(deletes(calls)).toEqual([])
+    expect(codeOf(text)).toMatch(/^\d{4}$/)
+  })
+  test('/merged по другому PR не стирает ожидание первого', async ($, on) => {
+    const calls: string[] = []
+    world(on, calls, [], LOCAL)
+    const { a, b } = await distinct($, on)                      // запуск по PR 13 раньше затирал ожидание PR 12
+    await say($, `удаляй ветку ${a} feature-merged`)
+    await merged($)
+    expect(has(calls, 'branch -D feature-merged')).toBe(true)  // PR 12 прошёл
+    await mergedPr($, '13')
+    expect(has(calls, 'branch -D feature-two')).toBe(false)    // PR 13 без своей строки не прошёл
+    await say($, `удаляй ветку ${b} feature-two`)
+    await mergedPr($, '13')
+    expect(has(calls, 'branch -D feature-two')).toBe(true)
+  })
+  test('код одного PR не подходит ветке другого', async ($, on) => {
+    const calls: string[] = []
+    world(on, calls, [], LOCAL)
+    const { a } = await distinct($, on)
+    await say($, `удаляй ветку ${a} feature-two`)               // код PR 12 на ветке PR 13
+    await mergedPr($, '13')
+    expect(has(calls, 'branch -D feature-two')).toBe(false)
+  })
+  test('два PR подтверждены одним сообщением: оба проходят', async ($, on) => {
+    const calls: string[] = []
+    world(on, calls, [], LOCAL)
+    const { a, b } = await distinct($, on)
+    await say($, `удаляй ветку ${a} feature-merged\nудаляй ветку ${b} feature-two`)
+    await merged($)
+    await mergedPr($, '13')
+    expect(has(calls, 'branch -D feature-merged')).toBe(true)
+    expect(has(calls, 'branch -D feature-two')).toBe(true)
+  })
+  test('защита та же: строка от мода и от фоновой задачи не принимается и через 20 минут', async ($, on) => {
+    const calls: string[] = []
+    const clock = world(on, calls, [], LOCAL)
+    const code = codeOf(await merged($))
+    await clock.advance(20 * MIN)
+    await say($, `удаляй ветку ${code} feature-merged`, { kind: 'plugin', name: 'other-mod', asUser: true })
+    await say($, `удаляй ветку ${code} feature-merged`, { kind: 'task-notification' })
+    await merged($)
+    expect(deletes(calls)).toEqual([])
   })
 })
