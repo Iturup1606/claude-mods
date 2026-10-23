@@ -1,9 +1,9 @@
 // Тесты commit-guard: подтверждение мерджа (gh pr merge) строкой «вливай <код> <номер>» в чате. Ничего не
-// выполняется: «инструмент» PowerShell — хук теста, $.store и $.process.run подменены. Коммит и пуш здесь не
-// проверяются: им нужен настоящий git и gh.
+// выполняется: «инструмент» PowerShell — хук теста, $.store и $.process.run подменены. Коммит здесь не
+// проверяется: ему нужен настоящий git. Пуш в ветку с закончившимся PR (0.4.0) проверяется на записанных ответах gh и git.
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { prNumber, scan } from '../hooks/register'
+import { prNumber, pushRefs, scan } from '../hooks/register'
 
 function world(on: On, ran: { n: number }, asked: { n: number }) {
   mock.store(on)
@@ -242,6 +242,108 @@ describe('код один на PR, срок 30 минут', () => {
     await say($, `вливай ${code} 108`, { kind: 'plugin', name: 'other-mod', asUser: true })
     await say($, `вливай ${code} 108`, { kind: 'task-notification' })
     await call($, MERGE)
+    expect(ran.n).toBe(0)
+  })
+})
+
+// Пуш в ветку с влитым или закрытым PR (0.4.0, правило 8.12): ответы gh и git записаны.
+function pushWorld(on: On, ran: { n: number }, prs: string | null, calls: string[], branch = 'feature-x') {
+  mock.store(on)
+  mock.clock(on)
+  on('process.run', (_$, e) => {
+    const a = e.argv.join(' ')
+    calls.push(a)
+    if (a.startsWith('gh repo view')) return { value: { exitCode: 0, stdout: 'true\n', stderr: '' } }
+    if (a.startsWith('git rev-parse --abbrev-ref HEAD')) return { value: { exitCode: 0, stdout: `${branch}\n`, stderr: '' } }
+    if (a.startsWith('gh pr list')) return { value: prs === null ? { exitCode: 1, stdout: '', stderr: 'boom' } : { exitCode: 0, stdout: prs, stderr: '' } }
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  on('tool.call', { tool: 'PowerShell' }, () => {
+    ran.n++
+    return { result: { stdout: 'ok', stderr: '', interrupted: false } }
+  })
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+}
+const MERGED_105 = '[{"number":105,"state":"MERGED"}]'
+
+describe('разбор git push', () => {
+  test('ветка из команды: remote пропускается, refspec local:remote берёт правую часть', () => {
+    expect(pushRefs('git push origin feature-x')).toEqual({ refs: ['feature-x'], head: false })
+    expect(pushRefs('git push -u origin feature-x')).toEqual({ refs: ['feature-x'], head: false })
+    expect(pushRefs('git push origin HEAD:refs/heads/other')).toEqual({ refs: ['other'], head: false })
+    expect(pushRefs('git push origin +local:remote')).toEqual({ refs: ['remote'], head: false })
+    expect(pushRefs('git push -o ci.skip origin feature-x')).toEqual({ refs: ['feature-x'], head: false })
+  })
+  test('без ветки или HEAD: текущая ветка', () => {
+    expect(pushRefs('git push')).toEqual({ refs: [], head: true })
+    expect(pushRefs('git push origin')).toEqual({ refs: [], head: true })
+    expect(pushRefs('git push origin HEAD')).toEqual({ refs: [], head: true })
+  })
+  test('удаление, --all, --mirror, --tags и теги: проверять нечего', () => {
+    expect(pushRefs('git push origin --delete old')).toBe(null)
+    expect(pushRefs('git push origin -d old')).toBe(null)
+    expect(pushRefs('git push --all origin')).toBe(null)
+    expect(pushRefs('git push origin --tags')).toBe(null)
+    expect(pushRefs('git push origin v1:refs/tags/v1')).toEqual({ refs: [], head: false })
+  })
+})
+
+describe('пуш в ветку с закончившимся PR (правило 8.12)', () => {
+  test('PR влит, открытого нет: отказ с номером PR и подсказкой про новую ветку, пуш не выполняется', async ($, on) => {
+    const ran = { n: 0 }, calls: string[] = []
+    pushWorld(on, ran, MERGED_105, calls)
+    const r = JSON.stringify(await $.tool.call({ tool: 'PowerShell', command: 'git push origin feature-x' }))
+    expect(r).toContain('#105 влит')
+    expect(r).toContain('origin/main')
+    expect(ran.n).toBe(0)
+  })
+  test('PR закрыт без мерджа: тоже отказ', async ($, on) => {
+    const ran = { n: 0 }, calls: string[] = []
+    pushWorld(on, ran, '[{"number":7,"state":"CLOSED"}]', calls)
+    const r = JSON.stringify(await $.tool.call({ tool: 'PowerShell', command: 'git push origin feature-x' }))
+    expect(r).toContain('#7 закрыт')
+    expect(ran.n).toBe(0)
+  })
+  test('есть открытый PR (даже если старый влит): пуш проходит', async ($, on) => {
+    const ran = { n: 0 }, calls: string[] = []
+    pushWorld(on, ran, '[{"number":105,"state":"MERGED"},{"number":127,"state":"OPEN"}]', calls)
+    await $.tool.call({ tool: 'PowerShell', command: 'git push origin feature-x' })
+    expect(ran.n).toBe(1)
+  })
+  test('PR у ветки ещё не было: пуш проходит', async ($, on) => {
+    const ran = { n: 0 }, calls: string[] = []
+    pushWorld(on, ran, '[]', calls)
+    await $.tool.call({ tool: 'PowerShell', command: 'git push -u origin feature-x' })
+    expect(ran.n).toBe(1)
+  })
+  test('git push без ветки: текущая ветка берётся из git, влитый PR — отказ', async ($, on) => {
+    const ran = { n: 0 }, calls: string[] = []
+    pushWorld(on, ran, MERGED_105, calls, 'old-branch')
+    const r = JSON.stringify(await $.tool.call({ tool: 'PowerShell', command: 'git push' }))
+    expect(r).toContain('old-branch')
+    expect(calls.some(c => c.startsWith('gh pr list --head old-branch'))).toBe(true)
+    expect(ran.n).toBe(0)
+  })
+  test('сбой gh pr list: отказ, а не пропуск', async ($, on) => {
+    const ran = { n: 0 }, calls: string[] = []
+    pushWorld(on, ran, null, calls)
+    const r = JSON.stringify(await $.tool.call({ tool: 'PowerShell', command: 'git push origin feature-x' }))
+    expect(r).toContain('не смог проверить PR')
+    expect(ran.n).toBe(0)
+  })
+  test('удаление ветки на сервере и пуш в main не проверяются', async ($, on) => {
+    const ran = { n: 0 }, calls: string[] = []
+    pushWorld(on, ran, MERGED_105, calls)
+    await $.tool.call({ tool: 'PowerShell', command: 'git push origin --delete old' })
+    await $.tool.call({ tool: 'PowerShell', command: 'git push origin main' })
+    expect(ran.n).toBe(2)
+    expect(calls.some(c => c.startsWith('gh pr list'))).toBe(false)
+  })
+  test('две ветки в одной команде: достаточно одной закончившейся', async ($, on) => {
+    const ran = { n: 0 }, calls: string[] = []
+    pushWorld(on, ran, MERGED_105, calls)
+    const r = JSON.stringify(await $.tool.call({ tool: 'PowerShell', command: 'git push origin a b' }))
+    expect(r).toContain('ветка a')
     expect(ran.n).toBe(0)
   })
 })
