@@ -1,0 +1,6 @@
+{
+  "name": "c-drive-guard",
+  "version": "0.1.0",
+  "author": { "name": "Igor (AuroKai)" },
+  "description": "Blocks any write or download to drive C: (Write/Edit to C:, commands writing to C: paths, global installs that default to C:, Remotion and HyperFrames renders without TEMP on D:) until the owner types the confirmation line with the code in chat."
+}

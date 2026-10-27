@@ -22,6 +22,12 @@
       "category": "productivity"
     },
     {
+      "name": "c-drive-guard",
+      "source": "./mods/c-drive-guard",
+      "description": "Blocks any write or download to drive C: (Write/Edit to C:, commands writing to C: paths, global installs that default to C:, Remotion and HyperFrames renders without TEMP on D:) until the owner types the confirmation line with the code in chat.",
+      "category": "productivity"
+    },
+    {
       "name": "merged-cleanup",
       "source": "./mods/merged-cleanup",
       "description": "/merged <PR number>: checks the PR is MERGED and its branch merged into main, shows what goes, deletes the worktree and branch after a yes and appends a line to changes.md.",
