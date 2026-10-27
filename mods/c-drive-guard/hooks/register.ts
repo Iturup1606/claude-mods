@@ -41,7 +41,9 @@ const WRITE_CMDS = new Set([
 const COPY_CMDS = new Set(['copy-item', 'cpi', 'copy', 'cp', 'move-item', 'mi', 'move', 'mv', 'robocopy', 'xcopy'])
 const DOWNLOAD_CMDS = new Set(['invoke-webrequest', 'iwr', 'invoke-restmethod', 'irm', 'curl', 'wget'])
 const OUT_FLAGS = new Set(['-o', '--output', '-outfile', '--output-document', '-destination', '-destinationpath'])
-const RENDER = /(remotion\s+render|npx\s+(-y\s+)?remotion\b|@remotion\/cli|hyperframes(@[\w.]+)?\s+render)/i
+// Свой скрипт рендера через API Remotion (node ...\render.mjs, @remotion/renderer) тоже оставляет профиль Chrome в TEMP:
+// 02-ninth-legion\inserts\render.mjs, порт 3927, 16 профилей на C: за 27-28.10.2026.
+const RENDER = /(remotion\s+render|npx\s+(-y\s+)?remotion\b|@remotion\/(cli|renderer)|hyperframes(@[\w.]+)?\s+render|\bnode(\.exe)?['"]?\s+(\S*[\\/])?render\.(mjs|cjs|js|ts)\b)/i
 const TEMP_ON_D = /(\$env:(temp|tmp)\s*=\s*['"]?[d-z]:|\b(set\s+)?(temp|tmp)=['"]?[d-z]:)/i
 
 type Seg = { text: string; tokens: string[] }
