@@ -107,6 +107,18 @@ describe('подтверждение в чате', () => {
     expect(ran.n).toBe(1)
   })
 
+  test('MCP download_image: путь на C: останавливается, на D: проходит', async ($, on) => {
+    let saved = 0
+    mock.store(on)
+    on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '' } }))
+    on('tool.call', { tool: 'mcp__archival-imagery__download_image' } as any, () => { saved++; return { result: { savedTo: 'x' } } })
+    const r1 = await $.tool.call({ tool: 'mcp__archival-imagery__download_image', url: 'https://x/a.jpg', savePath: 'C:/Users/User/Pictures/a.jpg' } as any)
+    expect(codeOf(r1)).toMatch(/^\d{4}$/)
+    expect(saved).toBe(0)
+    await $.tool.call({ tool: 'mcp__archival-imagery__download_image', url: 'https://x/a.jpg', savePath: 'D:\\Videos\\a.jpg' } as any)
+    expect(saved).toBe(1)
+  })
+
   test('строка не от человека и чужой код не принимаются', async ($, on) => {
     const ran = { n: 0 }
     world(on, ran)

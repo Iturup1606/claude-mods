@@ -242,6 +242,10 @@ export const register: Register = on => {
       return (await gate($, `${tool} ${path}`, fileReasons(path), tool)) ?? next(e)
     }).catch(($, e, next) => next.called ? next(e) : { deny: 'c-drive-guard: проверка упала, запись не пропускаю' })
   }
+  // MCP archival-imagery: download_image пишет по любому savePath (index.mjs:391-396), пример в описании ведёт на C:
+  on('tool.call', { tool: 'mcp__archival-imagery__download_image' } as any, async ($, e: any, next) => {
+    return (await gate($, `download_image ${e.savePath}`, fileReasons(e.savePath), 'archival-imagery')) ?? next(e)
+  }).catch(($, e, next) => next.called ? next(e) : { deny: 'c-drive-guard: проверка упала, запись не пропускаю' })
   on('prompt.submit', async ($, e, next) => {
     await acceptLines($, e.text, e.origin?.kind ?? 'нет')
     return next(e)
