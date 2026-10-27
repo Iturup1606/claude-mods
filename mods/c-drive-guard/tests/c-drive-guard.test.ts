@@ -35,6 +35,8 @@ describe('команды, которые пишут на C:, останавли�
     "pip install whisperx",
     "npx remotion render src/index.ts Main out/video.mp4",
     "npx hyperframes@0.8.202 render index.html",
+    "node D:\\YouTube\\CrownsAndRuins\\02-ninth-legion\\inserts\\render.mjs scene-07",
+    "cd D:\\YouTube\\x\\inserts; node render.mjs",
     "New-Item -ItemType Junction -Path C:\\Users\\User\\AppData\\Local\\ms-playwright -Target D:\\ClaudeData\\pw-browsers",
     "Set-Content -Path %USERPROFILE%\\x.txt -Value 1",
   ]
@@ -57,6 +59,8 @@ describe('чтение C:, запись на D: и служебные папки
     "Get-Date | Out-File C:\\Users\\User\\AppData\\Local\\Temp\\claude\\x\\note.txt",
     "Set-Content -Path C:\\Users\\User\\.claude\\settings.json -Value 1",
     "$env:TEMP='D:\\Temp\\claude'; $env:TMP='D:\\Temp\\claude'; npx remotion render src/index.ts Main out/video.mp4",
+    "$env:TEMP='D:\\Temp\\claude'; $env:TMP='D:\\Temp\\claude'; node D:\\YouTube\\x\\inserts\\render.mjs",
+    "py -3.12 -I D:\\Videos\\tests\\tools\\map1914\\render.py D:\\Videos\\out.mp4",
     "D:\\venvs\\wx\\Scripts\\python.exe -m pip install whisperx",
     "pip install --target D:\\Tools\\pylib requests",
     "npm install",
@@ -105,6 +109,18 @@ describe('подтверждение в чате', () => {
     const r3 = await $.tool.call({ tool: 'PowerShell', command: cmd } as any)
     expect(codeOf(r3)).toMatch(/^\d{4}$/)
     expect(ran.n).toBe(1)
+  })
+
+  test('MCP download_image: путь на C: останавливается, на D: проходит', async ($, on) => {
+    let saved = 0
+    mock.store(on)
+    on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '' } }))
+    on('tool.call', { tool: 'mcp__archival-imagery__download_image' } as any, () => { saved++; return { result: { savedTo: 'x' } } })
+    const r1 = await $.tool.call({ tool: 'mcp__archival-imagery__download_image', url: 'https://x/a.jpg', savePath: 'C:/Users/User/Pictures/a.jpg' } as any)
+    expect(codeOf(r1)).toMatch(/^\d{4}$/)
+    expect(saved).toBe(0)
+    await $.tool.call({ tool: 'mcp__archival-imagery__download_image', url: 'https://x/a.jpg', savePath: 'D:\\Videos\\a.jpg' } as any)
+    expect(saved).toBe(1)
   })
 
   test('строка не от человека и чужой код не принимаются', async ($, on) => {
