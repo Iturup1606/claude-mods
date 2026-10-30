@@ -3,7 +3,8 @@
 // git worktree remove и git clean отклоняет команду и пишет: что удаляется, сколько файлов, сколько весит и какие
 // строки «удаляй <цель>» владелец должен сам написать в чат. Без них команда не выполняется. Если цели не
 // посчитать (переменные, маски, конвейер, код внутри другого интерпретатора) — отказ без подтверждения:
-// переписать команду с явными путями. Исключений нет. Сбой проверки блокирует.
+// переписать команду с явными путями. Одно исключение (0.4.0): закончившиеся папки рендера render-* в двух
+// temp-кэшах Crowns & Ruins (см. RENDER_DIR). Сбой проверки блокирует.
 // Внешние программы — списком аргументов через $.process.run, PowerShell с выводом в UTF-8, без bash и sh.
 
 import type { EngineInterface, Register } from 'claude-code'
@@ -390,11 +391,67 @@ async function guardLog($: EngineInterface, line: string) {
   try { await $.process.run(['powershell.exe', '-NoProfile', '-Command', ps], { stdin: text, timeoutMs: 15000 }) } catch { /* журнал не обязателен */ }
 }
 
+// Исключение 0.4.0 (владелец, 2026-10-30): без кода удаляется папка render-<ГГГГММДД-ЧЧММСС>, которую render.mjs
+// шаблона Crowns & Ruins заводит под TEMP каждого рендера (Chrome оставляет там профили по 50 МБ; за Waterloo 245
+// штук, 7 ГБ). Только когда вся команда — удаление таких папок (Remove-Item и сокращения, rm в Bash; не git rm),
+// путь абсолютный и ровно на уровень ниже одного из двух temp-кэшей, и рендер закончен: в папке есть render.done,
+// процесс из render.pid не идёт, ни у одной программы этой папки нет в командной строке, внутри нет ссылок
+// (junction и symlink: Remove-Item -Recurse ушёл бы по ним наружу). Что-то не так — обычный отказ с кодом и причиной.
+const RENDER_DIR = /^(d:\\britain\\_cache\\temp|d:\\youtube\\crownsandruins\\_cache\\temp)\\render-\d{8}-\d{6}$/
+
+async function renderFree($: EngineInterface, ops: Op[]): Promise<{ ok: boolean; note?: string; paths: string[] }> {
+  if (!ops.every(o => o.kind === 'files' && FILE_CMDS.has(o.via))) return { ok: false, paths: [] }
+  const home = (await $.env.get('USERPROFILE')) ?? ''
+  const paths = ops.flatMap(o => (o.kind === 'files' ? o.paths : []).map(p => windowsPath(p, home)))
+  if (!paths.length || !paths.every(p => RENDER_DIR.test(norm(p)))) return { ok: false, paths }
+  const lit = JSON.stringify(paths).replace(/'/g, "''")
+  const script = [
+    '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+    `$ps = ConvertFrom-Json '${lit}'`,
+    // папку держат только Chrome рендера (--user-data-dir), node и ffmpeg; claude.exe не в счёт: у claude -p путь стоит
+    // в тексте промпта, и живой прогон 30.10 принял его за занятую папку
+    "$procs = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.Name -match '^(chrome|chrome-headless-shell|headless_shell|node|ffmpeg|ffprobe)\\.exe$' })",
+    '$out = foreach ($p in $ps) {',
+    "  $why = ''",
+    "  if (-not (Test-Path -LiteralPath $p -PathType Container)) { $why = 'папки нет' }",
+    "  elseif ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { $why = 'папка сама ссылка' }",
+    "  elseif (@(Get-ChildItem -LiteralPath $p -Recurse -Force -Attributes ReparsePoint -ErrorAction SilentlyContinue).Count) { $why = 'внутри есть ссылка' }",
+    "  elseif (-not (Test-Path -LiteralPath (Join-Path $p 'render.done') -PathType Leaf)) { $why = 'нет render.done: рендер не закончен' }",
+    '  else {',
+    "    $pf = Join-Path $p 'render.pid'",
+    "    if (Test-Path -LiteralPath $pf) { $id = ([string](Get-Content -LiteralPath $pf -Raw)).Trim(); if ($id -match '^\\d+$' -and (Get-Process -Id ([int]$id) -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'node' })) { $why = \"процесс рендера $id ещё идёт\" } }",
+    '    if (-not $why) { $busy = @($procs | Where-Object { $_.CommandLine.ToLower().Contains($p.ToLower()) }); if ($busy.Count) { $why = "папкой пользуется $($busy[0].Name) ($($busy[0].ProcessId))" } }',
+    '  }',
+    '  [pscustomobject]@{ path = $p; why = $why }',
+    '}',
+    'ConvertTo-Json -Compress -InputObject @($out)',
+  ].join('\n')
+  try {
+    const r = await $.process.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script], { timeoutMs: 60000 })
+    if (r.exitCode !== 0) return { ok: false, note: 'проверка рендера не сработала', paths }
+    const parsed = JSON.parse(r.stdout.trim() || '[]')
+    const rows = (Array.isArray(parsed) ? parsed : [parsed]) as { path: string; why: string }[]
+    if (rows.length !== paths.length) return { ok: false, note: 'проверка рендера вернула не все пути', paths }
+    const bad = rows.filter(x => x.why)
+    return bad.length ? { ok: false, note: bad.map(x => `${x.path}: ${x.why}`).join('; '), paths } : { ok: true, paths }
+  } catch {
+    return { ok: false, note: 'проверка рендера упала', paths }
+  }
+}
+
 // Отказ с причиной или null, если удаления нет либо владелец подтвердил в чате каждую цель.
 async function gate($: EngineInterface, command: string, shell: Shell): Promise<{ deny: string } | null> {
   const ops = scan(command, shell)
   if (!ops.length) return null
+  const rf = await renderFree($, ops)
+  if (rf.ok) {
+    await guardLog($, `${shell}: исключение render-*, рендер закончен, пропускаю без кода: ${rf.paths.join(' | ')}`)
+    $.ui.status('delete-guard: папка рендера удаляется без кода (рендер закончен)')
+    return null
+  }
+  if (rf.note) await guardLog($, `${shell}: исключение render-* не подошло: ${rf.note}`)
   const d = await describe($, ops)
+  if (rf.note) d.lines.push(`Исключение для папок рендера не подошло: ${rf.note}.`)
   const shown = d.lines.slice(0, 14).concat(d.lines.length > 14 ? [`… и ещё ${d.lines.length - 14} строк`] : [])
   const hasFiles = ops.some(o => o.kind === 'files' || o.kind === 'worktree' || o.kind === 'clean')
   const summary = `${shown.join('\n').slice(0, 1700)}${hasFiles && !d.unknown ? `\nИтого: ${plural(d.files)}, ${size(d.bytes)}.` : ''}`

@@ -357,3 +357,81 @@ describe('код один на цель, срок 30 минут', () => {
     expect(ran.n).toBe(0)
   })
 })
+
+// 0.4.0: папки рендера render-* в двух temp-кэшах удаляются без кода, когда рендер закончен.
+// Мир как world(), но запуск проверки рендера (скрипт с render.done) отвечает причиной why для каждого пути.
+function worldRender(on: On, ran: { n: number }, why: string) {
+  mock.env(on, { USERPROFILE: 'C:\\Users\\T' })
+  mock.store(on)
+  mock.clock(on)
+  on('process.run', (_$, e) => {
+    const s = e.argv[e.argv.length - 1] ?? ''
+    const m = /ConvertFrom-Json '(.*)'/.exec(s)
+    if (!m) return { value: { exitCode: 0, stdout: '', stderr: '' } }
+    const paths = JSON.parse(m[1].replace(/''/g, "'")) as string[]
+    const rows = s.includes('render.done')
+      ? paths.map(p => ({ path: p, why }))
+      : paths.map(p => ({ path: p, kind: 'dir', files: 3, bytes: 4096 }))
+    return { value: { exitCode: 0, stdout: JSON.stringify(rows), stderr: '' } }
+  })
+  on('tool.call', { tool: 'PowerShell' }, () => {
+    ran.n++
+    return { result: { stdout: 'ok', stderr: '', interrupted: false } }
+  })
+  on('tool.call', { tool: 'Bash' }, () => {
+    ran.n++
+    return { result: { stdout: 'ok', stderr: '', interrupted: false } }
+  })
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+}
+const RENDER = 'D:\\Britain\\_cache\\temp\\render-20261030-101500'
+const RENDER2 = 'D:\\YouTube\\CrownsAndRuins\\_cache\\temp\\render-20261030-101501'
+
+describe('исключение для папок рендера (0.4.0)', () => {
+  test('закончившийся рендер в temp-кэше Британии: без кода', async ($, on) => {
+    const ran = { n: 0 }
+    worldRender(on, ran, '')
+    await $.tool.call({ tool: 'PowerShell', command: `Remove-Item -LiteralPath '${RENDER}' -Recurse -Force` })
+    expect(ran.n).toBe(1)
+  })
+  test('две папки рендера в обоих кэшах и rm -rf в Bash: без кода', async ($, on) => {
+    const ran = { n: 0 }
+    worldRender(on, ran, '')
+    await $.tool.call({ tool: 'PowerShell', command: `Remove-Item -LiteralPath '${RENDER}' -Recurse -Force; rd /s /q "${RENDER2}"` })
+    await $.tool.call({ tool: 'Bash', command: 'rm -rf /d/Britain/_cache/temp/render-20261030-101500' } as never)
+    expect(ran.n).toBe(2)
+  })
+  test('рендер не закончен: отказ с кодом и причиной', async ($, on) => {
+    const ran = { n: 0 }
+    worldRender(on, ran, 'нет render.done: рендер не закончен')
+    const r = await $.tool.call({ tool: 'PowerShell', command: `Remove-Item -LiteralPath '${RENDER}' -Recurse -Force` })
+    expect(ran.n).toBe(0)
+    expect(codeOf(r)).toMatch(/^\d{4}$/)
+    expect(JSON.stringify(r)).toContain('рендер не закончен')
+  })
+  test('render-* в другой папке, сама temp, кривое имя, путь с .. и относительный: код', async ($, on) => {
+    const ran = { n: 0 }
+    worldRender(on, ran, '')
+    for (const p of ['D:\\claude-mods\\_test\\delete-repo\\render-20261030-101500', 'D:\\Britain\\_cache\\temp', 'D:\\Britain\\_cache\\npm',
+      'D:\\Britain\\_cache\\temp\\render-2026103-101500', 'D:\\Britain\\_cache\\temp\\render-20261030-101500\\..\\..\\npm',
+      'D:\\Britain\\_cache\\temp\\render-20261030-101500\\sub', 'render-20261030-101500']) {
+      const r = await $.tool.call({ tool: 'PowerShell', command: `Remove-Item -LiteralPath '${p}' -Recurse -Force` })
+      expect(codeOf(r)).toMatch(/^\d{4}$/)
+    }
+    expect(ran.n).toBe(0)
+  })
+  test('папка рендера вместе с другим путём в одной команде: код на всё', async ($, on) => {
+    const ran = { n: 0 }
+    worldRender(on, ran, '')
+    const r = await $.tool.call({ tool: 'PowerShell', command: `Remove-Item -LiteralPath '${RENDER}' -Recurse; Remove-Item D:\\t\\a.txt` })
+    expect(ran.n).toBe(0)
+    expect(JSON.stringify(r)).toContain('render-20261030-101500')
+  })
+  test('маска в папке рендера и git rm: как раньше', async ($, on) => {
+    const ran = { n: 0 }
+    worldRender(on, ran, '')
+    await $.tool.call({ tool: 'PowerShell', command: `Remove-Item '${RENDER}\\*' -Recurse` })
+    await $.tool.call({ tool: 'PowerShell', command: `git rm -r '${RENDER}'` })
+    expect(ran.n).toBe(0)
+  })
+})
