@@ -1,6 +1,6 @@
 {
   "name": "delete-guard",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Before any deletion (Remove-Item, del, rd, rm, git rm, git branch -d/-D, git push --delete, git worktree remove, git clean) shows what goes, how many files and how big, and asks Delete or Cancel. No yes, no deletion. PowerShell and Bash.",
   "author": { "name": "Igor (AuroKai)" },
   "license": "MIT",
