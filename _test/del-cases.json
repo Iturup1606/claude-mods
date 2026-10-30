@@ -2,5 +2,10 @@
   "file": "Remove-Item drop.txt",
   "folder": "rd /s /q old-dir",
   "branch": "git branch -D test-branch",
-  "list": "Get-ChildItem"
+  "list": "Get-ChildItem",
+  "render-ok": "Remove-Item -LiteralPath 'D:\\Britain\\_cache\\temp\\render-20261030-000001' -Recurse -Force",
+  "render-running": "Remove-Item -LiteralPath 'D:\\Britain\\_cache\\temp\\render-20261030-000002' -Recurse -Force",
+  "render-wrong-place": "Remove-Item -LiteralPath 'D:\\claude-mods\\_test\\delete-repo\\render-20261030-000003' -Recurse -Force",
+  "render-root": "Remove-Item -LiteralPath 'D:\\Britain\\_cache\\temp' -Recurse -Force",
+  "render-two": "Remove-Item -LiteralPath 'D:\\Britain\\_cache\\temp\\render-20261030-101738' -Recurse -Force; Remove-Item -LiteralPath 'D:\\Britain\\_cache\\temp\\render-20261030-101739' -Recurse -Force"
 }
