@@ -4,7 +4,7 @@
 // строки «удаляй <цель>» владелец должен сам написать в чат. Без них команда не выполняется. Если цели не
 // посчитать (переменные, маски, конвейер, код внутри другого интерпретатора) — отказ без подтверждения:
 // переписать команду с явными путями. Одно исключение (0.4.0): закончившиеся папки рендера render-* в двух
-// temp-кэшах Crowns & Ruins (см. RENDER_DIR). Сбой проверки блокирует.
+// temp-кэшах Crowns & Ruins и (0.4.2) D:\temp\om-render-* рендеров huashu-motion (см. RENDER_DIR). Сбой проверки блокирует.
 // Внешние программы — списком аргументов через $.process.run, PowerShell с выводом в UTF-8, без bash и sh.
 
 import type { EngineInterface, Register } from 'claude-code'
@@ -397,7 +397,9 @@ async function guardLog($: EngineInterface, line: string) {
 // путь абсолютный и ровно на уровень ниже одного из двух temp-кэшей, и рендер закончен: в папке есть render.done,
 // процесс из render.pid не идёт, ни у одной программы этой папки нет в командной строке, внутри нет ссылок
 // (junction и symlink: Remove-Item -Recurse ушёл бы по ним наружу). Что-то не так — обычный отказ с кодом и причиной.
-const RENDER_DIR = /^(d:\\britain\\_cache\\temp|d:\\youtube\\crownsandruins\\_cache\\temp)\\render-\d{8}-\d{6}$/
+// 0.4.2 (владелец, 2026-10-30): то же для D:\temp\om-render-<ГГГГММДД-ЧЧММСС> — TEMP одного рендера huashu-motion
+// (его Chrome оставляет профили om-chrome-* и scoped_dir*). render.done пишет сама команда рендера после выхода node.
+const RENDER_DIR = /^((d:\\britain\\_cache\\temp|d:\\youtube\\crownsandruins\\_cache\\temp)\\render|d:\\temp\\om-render)-\d{8}-\d{6}$/
 
 async function renderFree($: EngineInterface, ops: Op[]): Promise<{ ok: boolean; note?: string; paths: string[] }> {
   if (!ops.every(o => o.kind === 'files' && FILE_CMDS.has(o.via))) return { ok: false, paths: [] }

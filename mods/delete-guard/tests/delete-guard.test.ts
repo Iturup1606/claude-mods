@@ -435,3 +435,54 @@ describe('исключение для папок рендера (0.4.0)', () => 
     expect(ran.n).toBe(0)
   })
 })
+
+// 0.4.2: папка D:\temp\om-render-<ГГГГММДД-ЧЧММСС> рендера huashu-motion, те же условия «рендер закончен».
+const OM = 'D:\\temp\\om-render-20261030-112128'
+
+describe('исключение для папок рендера huashu-motion (0.4.2)', () => {
+  test('закончившийся рендер в D:\\temp, регистр букв и rm -rf в Bash: без кода', async ($, on) => {
+    const ran = { n: 0 }
+    worldRender(on, ran, '')
+    await $.tool.call({ tool: 'PowerShell', command: `Remove-Item -LiteralPath '${OM}' -Recurse -Force` })
+    await $.tool.call({ tool: 'PowerShell', command: `Remove-Item -LiteralPath 'd:\\TEMP\\OM-RENDER-20261030-112128' -Recurse -Force` })
+    await $.tool.call({ tool: 'Bash', command: 'rm -rf /d/temp/om-render-20261030-112128' } as never)
+    expect(ran.n).toBe(3)
+  })
+  test('рендер не закончен: отказ с кодом и причиной', async ($, on) => {
+    const ran = { n: 0 }
+    worldRender(on, ran, 'нет render.done: рендер не закончен')
+    const r = await $.tool.call({ tool: 'PowerShell', command: `Remove-Item -LiteralPath '${OM}' -Recurse -Force` })
+    expect(ran.n).toBe(0)
+    expect(codeOf(r)).toMatch(/^\d{4}$/)
+    expect(JSON.stringify(r)).toContain('рендер не закончен')
+  })
+  test('папку держит Chrome: отказ с кодом и причиной', async ($, on) => {
+    const ran = { n: 0 }
+    worldRender(on, ran, 'папкой пользуется chrome.exe (4242)')
+    const r = await $.tool.call({ tool: 'PowerShell', command: `Remove-Item -LiteralPath '${OM}' -Recurse -Force` })
+    expect(ran.n).toBe(0)
+    expect(codeOf(r)).toMatch(/^\d{4}$/)
+    expect(JSON.stringify(r)).toContain('chrome.exe (4242)')
+  })
+  test('чужое имя, другое место, хвост в имени, профиль Chrome, сама temp, .. и относительный путь: код', async ($, on) => {
+    const ran = { n: 0 }
+    worldRender(on, ran, '')
+    for (const p of ['D:\\temp\\om-render-20261030-112128-w3', 'D:\\temp\\render-20261030-112128', 'D:\\temp\\om-chrome-0oXo90',
+      'D:\\temp\\scoped_dir13660_1276876023', 'D:\\temp', 'D:\\Temp\\claude\\om-render-20261030-112128', 'C:\\temp\\om-render-20261030-112128',
+      'D:\\Britain\\_cache\\temp\\om-render-20261030-112128', 'D:\\temp\\om-render-2026103-112128', 'D:\\temp\\om-render-20261030-112128\\sub',
+      'D:\\temp\\om-render-20261030-112128\\..\\claude', 'om-render-20261030-112128']) {
+      const r = await $.tool.call({ tool: 'PowerShell', command: `Remove-Item -LiteralPath '${p}' -Recurse -Force` })
+      expect(codeOf(r)).toMatch(/^\d{4}$/)
+    }
+    expect(ran.n).toBe(0)
+  })
+  test('папка om-render вместе с другим путём, маска внутри и git rm: код', async ($, on) => {
+    const ran = { n: 0 }
+    worldRender(on, ran, '')
+    const r = await $.tool.call({ tool: 'PowerShell', command: `Remove-Item -LiteralPath '${OM}' -Recurse; Remove-Item D:\\t\\a.txt` })
+    expect(JSON.stringify(r)).toContain('om-render-20261030-112128')
+    await $.tool.call({ tool: 'PowerShell', command: `Remove-Item '${OM}\\*' -Recurse` })
+    await $.tool.call({ tool: 'PowerShell', command: `git rm -r '${OM}'` })
+    expect(ran.n).toBe(0)
+  })
+})
