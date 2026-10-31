@@ -1,6 +1,7 @@
 // delete-guard: сторож удаления (Windows, PowerShell и Bash).
 // Перед Remove-Item (ri, rm, del, erase, rd, rmdir), git rm, git branch -d/-D, git push --delete (и :ветка),
-// git worktree remove и git clean отклоняет команду и пишет: что удаляется, сколько файлов, сколько весит и какие
+// git worktree remove, git clean, Clear-RecycleBin, reg delete, Remove-ItemProperty (0.5.0: и всё это внутри
+// Start-Process, в том числе -Verb RunAs) отклоняет команду и пишет: что удаляется, сколько файлов, сколько весит и какие
 // строки «удаляй <цель>» владелец должен сам написать в чат. Без них команда не выполняется. Если цели не
 // посчитать (переменные, маски, конвейер, код внутри другого интерпретатора) — отказ без подтверждения:
 // переписать команду с явными путями. Одно исключение (0.4.0): закончившиеся папки рендера render-* в двух
@@ -18,15 +19,21 @@ type Op =
   | { kind: 'remote-branch'; dir?: string; remote: string; names: string[] }
   | { kind: 'worktree'; dir?: string; path: string }
   | { kind: 'clean'; dir?: string; args: string[] }
+  | { kind: 'registry'; via: string; paths: string[]; values?: string[] }
+  | { kind: 'recycle'; drives: string[] }                  // пусто: корзины всех дисков
   | { kind: 'unknown'; why: string; text: string }
 
 const FILE_CMDS = new Set(['remove-item', 'ri', 'rm', 'del', 'erase', 'rd', 'rmdir'])
+const REG_PROP_CMDS = new Set(['remove-itemproperty', 'rp'])
+const START_CMDS = new Set(['start-process', 'saps', 'start'])
+const START_VALUE_PARAMS = new Set(['-verb', '-workingdirectory', '-windowstyle', '-redirectstandardoutput', '-redirectstandardinput', '-redirectstandarderror', '-credential'])
+const REG_PATH = /^(registry::)?(hk(lm|cu|cr|u|cc)|hkey_[a-z_]+)(:|\\|\/|$)/i
 const CD_CMDS = new Set(['cd', 'chdir', 'set-location', 'sl', 'push-location', 'pushd'])
 const INTERP = new Set(['powershell', 'pwsh', 'cmd', 'bash', 'sh', 'py', 'python', 'python3', 'node'])
 const PS_VALUE_PARAMS = new Set(['-erroraction', '-ea', '-warningaction', '-wa', '-informationaction', '-infa', '-credential', '-stream', '-errorvariable', '-ev', '-outvariable', '-ov'])
 const PS_PATH_PARAMS = new Set(['-path', '-literalpath', '-lp', '-pspath'])
 const PS_MASK_PARAMS = new Set(['-filter', '-include', '-exclude'])
-const DELETE_WORDS = /(^|[\s;&|(`'"])(remove-item|ri|rm|del|erase|rd|rmdir)(\.exe)?(?=[\s;&|)'"]|$)|\[(system\.)?io\.(file|directory)\]::delete|\.delete\(\)|shutil\.rmtree|os\.(remove|unlink|rmdir)|\bunlink(sync)?\(|\brmsync\(|fs\.rm\(|git\s+(branch\s+-[a-z]*[dD]|push\s+.*(--delete|\s:)|worktree\s+remove|clean|rm\b)/i
+const DELETE_WORDS = /(^|[\s;&|(`'"])(remove-item|remove-itemproperty|clear-recyclebin|ri|rm|del|erase|rd|rmdir)(\.exe)?(?=[\s;&|)'"]|$)|\breg(\.exe)?\s+delete\b|\[(system\.)?io\.(file|directory)\]::delete|\.delete\(\)|shutil\.rmtree|os\.(remove|unlink|rmdir)|\bunlink(sync)?\(|\brmsync\(|fs\.rm\(|git\s+(branch\s+-[a-z]*[dD]|push\s+.*(--delete|\s:)|worktree\s+remove|clean|rm\b)/i
 
 // Делит команду на части по ; && || | и переводам строк, не трогая кавычки. Помнит, пришла ли часть по конвейеру.
 function segments(command: string): { text: string; piped: boolean }[] {
@@ -84,7 +91,11 @@ function parseSegment(seg: Seg, shell: Shell): Op | null {
   // cmd /c del ... : разбираем то, что после /c
   if (name === 'cmd' ) {
     const k = t.findIndex(x => /^\/[ck]$/i.test(x.v))
-    if (k > 0 && k + 1 < t.length) { t = t.slice(k + 1); name = baseName(t[0].v) }
+    if (k > 0 && k + 1 < t.length) {
+      t = t.slice(k + 1)
+      if (t.length === 1 && /\s/.test(t[0].v)) t = tokens(t[0].v)   // cmd /c "rd папка": команда целиком в кавычках
+      name = baseName(t[0].v)
+    }
   }
   if (INTERP.has(name)) {
     return DELETE_WORDS.test(seg.text) ? { kind: 'unknown', why: `удаление внутри ${name}: цели не разобрать`, text: seg.text } : null
@@ -94,7 +105,102 @@ function parseSegment(seg: Seg, shell: Shell): Op | null {
   }
   if (FILE_CMDS.has(name)) return parseFiles(seg, t.slice(1), name, shell)
   if (name === 'git') return parseGit(seg, t.slice(1))
+  if (name === 'reg') return parseReg(seg, t.slice(1))
+  if (REG_PROP_CMDS.has(name)) return parseRegProp(seg, t.slice(1))
+  if (name === 'clear-recyclebin') return parseRecycle(seg, t.slice(1))
   return null
+}
+
+// Путь реестра в виде для строки подтверждения: HKCU:\Software и Registry::HKCU\Software становятся HKCU\Software.
+function regPath(p: string): string {
+  return p.replace(/^registry::/i, '').replace(/^(hk[a-z]+|hkey_[a-z_]+):(?=\\|\/|$)/i, '$1').replace(/\//g, '\\').replace(/\\+$/, '')
+}
+
+// reg delete <ключ> [/v имя | /ve | /va] [/f]. Остальные подкоманды reg (query, add, export) не удаляют.
+function parseReg(seg: Seg, args: Tok[]): Op | null {
+  if (args[0]?.v.toLowerCase() !== 'delete') return null
+  const key = args[1]
+  if (!key || key.risky || key.v.startsWith('/')) return { kind: 'unknown', why: 'ключ реестра не разобрать', text: seg.text }
+  const rest = args.slice(2)
+  const v = rest.findIndex(x => x.v.toLowerCase() === '/v')
+  if (v >= 0 && (!rest[v + 1] || rest[v + 1].risky)) return { kind: 'unknown', why: 'значение реестра не разобрать', text: seg.text }
+  const values = v >= 0 ? [rest[v + 1].v]
+    : rest.some(x => x.v.toLowerCase() === '/va') ? ['все значения']
+    : rest.some(x => x.v.toLowerCase() === '/ve') ? ['по умолчанию'] : undefined
+  return { kind: 'registry', via: 'reg delete', paths: [regPath(key.v)], values }
+}
+
+// Remove-ItemProperty [-Path] <ключ> [-Name] <значения>: запятые в списке имён уже разделены в tokens.
+function parseRegProp(seg: Seg, args: Tok[]): Op {
+  if (seg.piped) return { kind: 'unknown', why: 'цели приходят по конвейеру', text: seg.text }
+  const paths: string[] = [], values: string[] = []
+  let into: 'path' | 'name' | null = null
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i], lower = a.v.toLowerCase()
+    if (a.raw.startsWith('-')) {
+      if (PS_MASK_PARAMS.has(lower)) return { kind: 'unknown', why: `маска ${a.v}`, text: seg.text }
+      into = PS_PATH_PARAMS.has(lower) ? 'path' : lower === '-name' ? 'name' : null
+      if (!into && PS_VALUE_PARAMS.has(lower)) i++
+      continue
+    }
+    if (a.risky) return { kind: 'unknown', why: 'в целях переменная, маска или выражение', text: seg.text }
+    const to = into ?? (paths.length ? 'name' : 'path')
+    if (to === 'path') paths.push(regPath(a.v)); else values.push(a.v)
+  }
+  if (!paths.length || !values.length) return { kind: 'unknown', why: 'не видно, какое значение удаляется', text: seg.text }
+  return { kind: 'registry', via: 'remove-itemproperty', paths, values }
+}
+
+// Clear-RecycleBin [-DriveLetter] C: без буквы очищает корзины всех дисков.
+function parseRecycle(seg: Seg, args: Tok[]): Op {
+  if (seg.piped) return { kind: 'unknown', why: 'диск приходит по конвейеру', text: seg.text }
+  const drives: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i], lower = a.v.toLowerCase()
+    if (a.raw.startsWith('-')) { if (PS_VALUE_PARAMS.has(lower)) i++; continue }
+    if (a.risky) return { kind: 'unknown', why: 'диск корзины не разобрать', text: seg.text }
+    drives.push(a.v.replace(/[:\\/]+$/, '').toUpperCase())
+  }
+  return { kind: 'recycle', drives }
+}
+
+// Снимает внешние кавычки PowerShell и его удвоение кавычки внутри.
+function unquote(raw: string): string {
+  if (raw.length >= 2 && raw.startsWith("'") && raw.endsWith("'")) return raw.slice(1, -1).replace(/''/g, "'")
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) return raw.slice(1, -1).replace(/`"|""/g, '"')
+  return raw
+}
+
+// Start-Process: команда, которую запустит новый процесс, одной строкой, или null, если это не Start-Process.
+// Так rd в строке -ArgumentList проходит тот же разбор, что и обычная команда (Netmarble, 2026-10-30: мимо кода).
+// Скрипт в -File и -EncodedCommand сторож не читает: это ограничение описано в README.
+function startInner(seg: Seg): string | null {
+  let t = seg.tokens
+  while (t.length && (t[0].v === '&' || t[0].v === '.')) t = t.slice(1)
+  if (!t.length || !START_CMDS.has(baseName(t[0].v))) return null
+  const args = t.slice(1), list: string[] = []
+  let file: string | undefined
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i], lower = a.v.toLowerCase()
+    if (a.raw.startsWith('-')) {
+      if (lower === '-filepath') file = args[++i] ? unquote(args[i].raw) : undefined
+      else if (lower === '-argumentlist' || lower === '-args') while (args[i + 1] && !args[i + 1].raw.startsWith('-')) list.push(unquote(args[++i].raw))
+      else if (START_VALUE_PARAMS.has(lower)) i++
+      continue
+    }
+    if (file === undefined) file = unquote(a.raw); else list.push(unquote(a.raw))
+  }
+  if (file === undefined) return null
+  const text = list.join(' ')
+  if (baseName(file) === 'powershell' || baseName(file) === 'pwsh') {
+    const inner = tokens(text)
+    const c = inner.findIndex(x => /^-c(ommand)?$/i.test(x.v))
+    if (c >= 0) {
+      const rest = inner.slice(c + 1)
+      return rest.length === 1 ? unquote(rest[0].raw) : rest.map(x => x.raw).join(' ')
+    }
+  }
+  return `"${file}" ${text}`
 }
 
 function parseFiles(seg: Seg, args: Tok[], via: string, shell: Shell): Op {
@@ -115,6 +221,9 @@ function parseFiles(seg: Seg, args: Tok[], via: string, shell: Shell): Op {
     paths.push(a.v)
   }
   if (!paths.length) return { kind: 'unknown', why: 'не видно, что удаляется', text: seg.text }
+  const reg = paths.filter(p => REG_PATH.test(p)).length
+  if (reg === paths.length) return { kind: 'registry', via, paths: paths.map(regPath) }
+  if (reg) return { kind: 'unknown', why: 'файлы и реестр в одной команде: удаляй раздельно', text: seg.text }
   return { kind: 'files', via, dir: seg.dir, paths }
 }
 
@@ -171,6 +280,13 @@ export function scan(command: string, shell: Shell): Op[] {
     if (CD_CMDS.has(first)) {
       const a = seg.tokens.slice(1).find(x => !x.raw.startsWith('-'))
       if (a) dir = a.risky ? undefined : a.v
+      continue
+    }
+    const inner = shell === 'PowerShell' ? startInner(seg) : null
+    if (inner !== null) {
+      const sub = scan(inner, shell).map(o => (dir && 'dir' in o && !o.dir ? { ...o, dir } : o))
+      if (sub.length) ops.push(...sub)
+      else if (DELETE_WORDS.test(inner)) ops.push({ kind: 'unknown', why: 'похоже на удаление внутри Start-Process', text: seg.text })
       continue
     }
     const op = parseSegment(seg, shell)
@@ -230,6 +346,25 @@ async function count($: EngineInterface, paths: string[], dir?: string): Promise
   }
 }
 
+// Сколько лежит в корзине диска и есть ли в ней ссылки: очистка могла бы задеть то, на что они указывают.
+async function recycleInfo($: EngineInterface, drive: string): Promise<{ items: number; bytes: number; links: number } | null> {
+  const script = [
+    '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+    `$d = '${drive.replace(/'/g, "''")}'`,
+    '$ns = (New-Object -ComObject Shell.Application).NameSpace(10)',
+    "$i = @($ns.Items() | Where-Object { $_.Path -like \"$($d):\\*\" })",
+    "$l = @(Get-ChildItem -LiteralPath \"$($d):\\`$Recycle.Bin\" -Recurse -Force -Attributes ReparsePoint -ErrorAction SilentlyContinue)",
+    'ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ items = $i.Count; bytes = [long](($i | Measure-Object Size -Sum).Sum); links = $l.Count })',
+  ].join('\n')
+  try {
+    const r = await $.process.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script], { timeoutMs: 60000 })
+    if (r.exitCode !== 0 || !r.stdout.trim()) return null
+    return JSON.parse(r.stdout.trim())
+  } catch {
+    return null
+  }
+}
+
 async function git($: EngineInterface, dir: string | undefined, args: string[]) {
   try { return await $.process.run(['git', ...(dir ? ['-C', dir] : []), ...args], { timeoutMs: 30000 }) } catch { return null }
 }
@@ -281,6 +416,23 @@ async function describe($: EngineInterface, ops: Op[]): Promise<{ lines: string[
       if (!list) { unknown = true; lines.push('- список не получить (git clean -n не сработал)') }
       else if (!list.length) lines.push('- удалять нечего')
       else addCounts(await count($, list, op.dir), list)
+    } else if (op.kind === 'registry') {
+      lines.push(`${op.via}:`)
+      for (const p of op.paths) {
+        let missing = false
+        try { missing = (await $.process.run(['reg', 'query', p], { timeoutMs: 15000 })).exitCode !== 0 } catch { /* не проверить: показываем как есть */ }
+        for (const v of op.values ?? [undefined]) {
+          keys.push(v ? `реестр ${p} значение ${v}` : `реестр ${p}`)
+          lines.push(`- ${v ? `значение «${v}» в ключе реестра ${p}` : `ключ реестра ${p} со всем содержимым`}${missing ? ' (такого ключа нет)' : ''}`)
+        }
+      }
+    } else if (op.kind === 'recycle') {
+      if (!op.drives.length) { keys.push('корзину всех дисков'); lines.push('- корзины всех дисков (Clear-RecycleBin без буквы диска)') }
+      for (const d of op.drives) {
+        keys.push(`корзину ${d}:`)
+        const info = await recycleInfo($, d)
+        lines.push(info ? `- корзина диска ${d}: объектов ${info.items}, ${size(info.bytes)}${info.links ? `; ВНИМАНИЕ: внутри ссылок ${info.links}, сначала убери их через rmdir без /s` : ''}` : `- корзина диска ${d} (посчитать не удалось)`)
+      }
     }
   }
   return { lines, files, bytes, unknown, keys }

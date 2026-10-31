@@ -44,6 +44,70 @@ describe('разбор команд', () => {
   })
 })
 
+// 0.5.0: то, что 2026-10-30 прошло мимо кода при чистке диска C:.
+describe('разбор: корзина, Start-Process, реестр', () => {
+  test('Clear-RecycleBin: диск, все диски, переменная', () => {
+    expect(scan('Clear-RecycleBin -DriveLetter C -Force', 'PowerShell')).toEqual([{ kind: 'recycle', drives: ['C'] }])
+    expect(scan('Clear-RecycleBin -Force -Confirm:$false', 'PowerShell')).toEqual([{ kind: 'recycle', drives: [] }])
+    expect(scan('Clear-RecycleBin D:', 'PowerShell')).toEqual([{ kind: 'recycle', drives: ['D'] }])
+    expect(kinds('Clear-RecycleBin -DriveLetter $d')).toEqual(['unknown'])
+  })
+  test('Start-Process: rd в строке -ArgumentList с -Verb RunAs', () => {
+    const cmd = `Start-Process cmd -Verb RunAs -Wait -ArgumentList '/c rd "C:\\Program Files\\Netmarble"'`
+    expect(scan(cmd, 'PowerShell')).toEqual([{ kind: 'files', via: 'rd', dir: undefined, paths: ['C:\\Program Files\\Netmarble'] }])
+  })
+  test('Start-Process: список аргументов, -FilePath, cmd /c в кавычках', () => {
+    expect(scan(`Start-Process -FilePath cmd.exe -ArgumentList '/c','del','D:\\t\\a.txt'`, 'PowerShell'))
+      .toEqual([{ kind: 'files', via: 'del', dir: undefined, paths: ['D:\\t\\a.txt'] }])
+    expect(scan(`Start-Process cmd '/c "rd D:\\t\\old"'`, 'PowerShell'))
+      .toEqual([{ kind: 'files', via: 'rd', dir: undefined, paths: ['D:\\t\\old'] }])
+  })
+  test('Start-Process: PowerShell -Command, в том числе с удвоенной кавычкой', () => {
+    expect(scan(`Start-Process powershell -Verb RunAs -ArgumentList '-Command Remove-Item -LiteralPath ''D:\\t\\a b.txt'' -Force'`, 'PowerShell'))
+      .toEqual([{ kind: 'files', via: 'remove-item', dir: undefined, paths: ['D:\\t\\a b.txt'] }])
+    expect(scan(`saps pwsh -ArgumentList '-c "Remove-Item D:\\t\\a.txt"'`, 'PowerShell'))
+      .toEqual([{ kind: 'files', via: 'remove-item', dir: undefined, paths: ['D:\\t\\a.txt'] }])
+  })
+  test('Start-Process: реестр и корзина внутри, папка от Set-Location', () => {
+    expect(kinds(`Start-Process reg -Verb RunAs -ArgumentList 'delete HKCU\\Software\\X /f'`)).toEqual(['registry'])
+    expect(kinds(`Start-Process powershell -ArgumentList '-Command Clear-RecycleBin -DriveLetter C -Force'`)).toEqual(['recycle'])
+    expect(scan(`Set-Location D:\\t; Start-Process cmd -ArgumentList '/c del a.txt'`, 'PowerShell'))
+      .toEqual([{ kind: 'files', via: 'del', dir: 'D:\\t', paths: ['a.txt'] }])
+  })
+  test('Start-Process: переменная в цели удаления, список неизвестен', () => {
+    expect(kinds(`Start-Process cmd -ArgumentList "/c rd $target"`)).toEqual(['unknown'])
+  })
+  test('reg delete: ключ, значение, все значения, в cmd /c', () => {
+    expect(scan('reg delete "HKCU\\Software\\X" /f', 'PowerShell')).toEqual([{ kind: 'registry', via: 'reg delete', paths: ['HKCU\\Software\\X'], values: undefined }])
+    expect(scan('reg.exe delete HKLM\\Software\\X /v Name /f', 'PowerShell')).toEqual([{ kind: 'registry', via: 'reg delete', paths: ['HKLM\\Software\\X'], values: ['Name'] }])
+    expect(scan('reg delete HKCU\\Software\\X /va /f', 'PowerShell')).toEqual([{ kind: 'registry', via: 'reg delete', paths: ['HKCU\\Software\\X'], values: ['все значения'] }])
+    expect(kinds('cmd /c reg delete HKCU\\Software\\X /f')).toEqual(['registry'])
+    expect(kinds('reg delete $key /f')).toEqual(['unknown'])
+  })
+  test('Remove-ItemProperty: ключ и имена', () => {
+    const want = [{ kind: 'registry', via: 'remove-itemproperty', paths: ['HKCU\\Software\\X'], values: ['A', 'B'] }]
+    expect(scan(`Remove-ItemProperty -Path 'HKCU:\\Software\\X' -Name 'A','B'`, 'PowerShell')).toEqual(want)
+    expect(scan(`Remove-ItemProperty 'HKCU:\\Software\\X' A,B -Force`, 'PowerShell')).toEqual(want)
+    expect(kinds('rp HKCU:\\Software\\X -Name A')).toEqual(['registry'])
+    expect(kinds('Remove-ItemProperty -Path $k -Name A')).toEqual(['unknown'])
+    expect(kinds('Get-Item HKCU:\\X | Remove-ItemProperty -Name A')).toEqual(['unknown'])
+  })
+  test('Remove-Item по реестру: код вместо сбоя, смесь с файлами не проходит', () => {
+    expect(scan(`Remove-Item -LiteralPath 'Registry::HKEY_CURRENT_USER\\Software\\X' -Recurse`, 'PowerShell'))
+      .toEqual([{ kind: 'registry', via: 'remove-item', paths: ['HKEY_CURRENT_USER\\Software\\X'] }])
+    expect(kinds(`Remove-Item -LiteralPath 'D:\\t\\a','HKCU:\\Software\\X' -Recurse`)).toEqual(['unknown'])
+  })
+  test('удаление в кавычках чужой команды не срабатывает ложно', () => {
+    expect(kinds('reg query HKCU\\Software\\X')).toEqual([])
+    expect(kinds('reg export HKCU\\Software\\X D:\\t\\x.reg /y')).toEqual([])
+    expect(kinds('Set-ItemProperty -Path HKCU:\\Software\\X -Name A -Value 1')).toEqual([])
+    expect(kinds('Start-Process notepad')).toEqual([])
+    expect(kinds('start https://example.com')).toEqual([])
+    expect(kinds(`Start-Process powershell -Verb RunAs -ArgumentList '-ExecutionPolicy Bypass -File "D:\\t\\x.ps1"'`)).toEqual([])
+    expect(kinds('git commit -m "Clear-RecycleBin и reg delete теперь с кодом"')).toEqual([])
+  })
+})
+
 // Мир под плагином: подсчёт файлов, переменные, хранилище, «инструмент» и низ для сообщений из чата.
 // Кнопок нет: подтверждение — строка «удаляй <код> <путь>» в сообщении, код берётся из отказа.
 function world(on: On, ran: { n: number }, asked: { n: number }) {
@@ -483,6 +547,78 @@ describe('исключение для папок рендера huashu-motion (0
     expect(JSON.stringify(r)).toContain('om-render-20261030-112128')
     await $.tool.call({ tool: 'PowerShell', command: `Remove-Item '${OM}\\*' -Recurse` })
     await $.tool.call({ tool: 'PowerShell', command: `git rm -r '${OM}'` })
+    expect(ran.n).toBe(0)
+  })
+})
+describe('код для корзины, реестра и Start-Process (0.5.0)', () => {
+  const RUN = async ($: Eng, command: string) => $.tool.call({ tool: 'PowerShell', command })
+  test('Clear-RecycleBin: отказ с кодом, после строки владельца проходит один раз', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const cmd = 'Clear-RecycleBin -DriveLetter C -Force'
+    const r = await RUN($, cmd)
+    const code = codeOf(r)
+    expect(code).toMatch(/^\d{4}$/)
+    expect(JSON.stringify(r)).toContain(`удаляй ${code} корзину C:`)
+    expect(ran.n).toBe(0)
+    await say($, `удаляй ${code} корзину C:`)
+    await RUN($, cmd)
+    expect(ran.n).toBe(1)
+    await RUN($, cmd)
+    expect(ran.n).toBe(1)
+  })
+  test('Clear-RecycleBin без буквы: своя цель, строка для одного диска не подходит', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const code = codeOf(await RUN($, 'Clear-RecycleBin -Force'))
+    await say($, `удаляй ${code} корзину C:`)
+    await RUN($, 'Clear-RecycleBin -Force')
+    expect(ran.n).toBe(0)
+    await say($, `удаляй ${code} корзину всех дисков`)
+    await RUN($, 'Clear-RecycleBin -Force')
+    expect(ran.n).toBe(1)
+  })
+  test('Start-Process с rd: код на саму папку', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const cmd = `Start-Process cmd -Verb RunAs -Wait -ArgumentList '/c rd "D:\\t\\old"'`
+    const code = codeOf(await RUN($, cmd))
+    expect(code).toMatch(/^\d{4}$/)
+    expect(ran.n).toBe(0)
+    await say($, `удаляй ${code} D:\\t\\old`)
+    await RUN($, cmd)
+    expect(ran.n).toBe(1)
+  })
+  test('reg delete: код на ключ', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const cmd = 'reg delete "HKCU\\Software\\X" /f'
+    const r = await RUN($, cmd)
+    const code = codeOf(r)
+    expect(JSON.stringify(r)).toContain('со всем содержимым')
+    expect(ran.n).toBe(0)
+    await say($, `удаляй ${code} реестр HKCU\\Software\\X`)
+    await RUN($, cmd)
+    expect(ran.n).toBe(1)
+  })
+  test('Remove-ItemProperty: по строке на каждое значение', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const cmd = `Remove-ItemProperty -Path 'HKCU:\\Software\\X' -Name A,B`
+    const code = codeOf(await RUN($, cmd))
+    await say($, `удаляй ${code} реестр HKCU\\Software\\X значение A`)
+    await RUN($, cmd)
+    expect(ran.n).toBe(0)
+    await say($, `удаляй ${code} реестр HKCU\\Software\\X значение B`)
+    await RUN($, cmd)
+    expect(ran.n).toBe(1)
+  })
+  test('Remove-Item по реестру: код, а не «проверка упала»', async ($, on) => {
+    const ran = { n: 0 }, asked = { n: 0 }
+    world(on, ran, asked)
+    const r = await RUN($, `Remove-Item -LiteralPath 'HKCU:\\Software\\X' -Recurse -Force`)
+    expect(codeOf(r)).toMatch(/^\d{4}$/)
+    expect(JSON.stringify(r)).not.toContain('проверка упала')
     expect(ran.n).toBe(0)
   })
 })
